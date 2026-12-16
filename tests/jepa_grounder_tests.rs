@@ -355,7 +355,8 @@ fn test_safetensors_vjepa2_encoder_with_decision_head_grounds_under_10ms() {
     patch_proj[0] = 1.0;
     let query_proj = vec![0.0f32; head_out_dim * query_in_dim];
     let mut query_bias = vec![0.0f32; head_out_dim];
-    query_bias[0] = 1.0;
+    // Sharp attention scale so soft-argmax concentrates probability mass on the bright target box.
+    query_bias[0] = 10.0;
 
     let head_path = unique_temp_path("vjepa2_head");
     write_safetensors(

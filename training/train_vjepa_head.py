@@ -23,17 +23,22 @@ import dataclasses
 import json
 import math
 import random
+import struct
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any, Iterable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
 DEFAULT_MODEL_ID = "facebook/vjepa2-vitl-fpc64-256"
 DEFAULT_OUTPUT_PATH = Path("vjepa2_decision_head.safetensors")
+
+VJEPA2_PATCH_WEIGHT_KEY = "encoder.embeddings.patch_embeddings.proj.weight"
+VJEPA2_PATCH_BIAS_KEY = "encoder.embeddings.patch_embeddings.proj.bias"
 
 GRID_H = 16
 GRID_W = 16
@@ -373,6 +378,29 @@ def load_grounding_samples(
     return samples
 
 
+def _preprocess_image_nearest_nchw(
+    image_path: Path,
+    image_size: int = IMAGE_SIZE,
+) -> torch.Tensor:
+    """Load an RGB screenshot and resize via exact nearest-neighbor matching `SafetensorsVJepa2Encoder`."""
+    from PIL import Image
+
+    with Image.open(image_path) as img:
+        rgb = img.convert("RGB")
+        frame_w, frame_h = rgb.size
+        raw_bytes = bytearray(rgb.tobytes())
+
+    full = torch.frombuffer(raw_bytes, dtype=torch.uint8).reshape(frame_h, frame_w, 3)
+    src_x = torch.tensor([min((x * frame_w) // image_size, frame_w - 1) for x in range(image_size)], dtype=torch.long)
+    src_y = torch.tensor([min((y * frame_h) // image_size, frame_h - 1) for y in range(image_size)], dtype=torch.long)
+    resized = full[src_y[:, None], src_x[None, :]]  # (H, W, 3)
+
+    tensor = resized.permute(2, 0, 1).to(dtype=torch.float32) / 255.0
+    mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, dtype=torch.float32).view(3, 1, 1)
+    return (tensor - mean) / std
+
+
 def _preprocess_image_to_video_tensor(
     image_path: Path,
     image_size: int = IMAGE_SIZE,
@@ -395,7 +423,7 @@ def _preprocess_image_to_video_tensor(
 
 
 class GroundingImageDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
-    """Dataset yielding `(video_frames, query_vec, target_uv)` for V-JEPA 2 head training."""
+    """Dataset yielding `(image_or_video, query_vec, target_uv)` for V-JEPA 2 head training."""
 
     def __init__(
         self,
@@ -403,25 +431,325 @@ class GroundingImageDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tens
         image_size: int = IMAGE_SIZE,
         num_frames: int = NUM_FRAMES,
         query_dim: int = QUERY_DIM,
+        patch_proj_only: bool = False,
     ) -> None:
         self.samples = samples
         self.image_size = image_size
         self.num_frames = num_frames
         self.query_dim = query_dim
+        self.patch_proj_only = patch_proj_only
 
     def __len__(self) -> int:
         return len(self.samples)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         sample = self.samples[index]
-        video = _preprocess_image_to_video_tensor(
-            sample.image_path,
-            image_size=self.image_size,
-            num_frames=self.num_frames,
-        )
+        if self.patch_proj_only:
+            visual = _preprocess_image_nearest_nchw(
+                sample.image_path,
+                image_size=self.image_size,
+            )
+        else:
+            visual = _preprocess_image_to_video_tensor(
+                sample.image_path,
+                image_size=self.image_size,
+                num_frames=self.num_frames,
+            )
         query_vec = encode_query_features(sample.target_desc, dim=self.query_dim)
         target_uv = torch.tensor([sample.u, sample.v], dtype=torch.float32)
-        return video, query_vec, target_uv
+        return visual, query_vec, target_uv
+
+
+@dataclasses.dataclass(frozen=True)
+class _WidgetArchetype:
+    name: str
+    rgb_min: tuple[int, int, int]
+    rgb_max: tuple[int, int, int]
+    w_range: tuple[float, float]
+    h_range: tuple[float, float]
+    theme_filter: str  # "any", "dark_bg", "light_bg"
+    queries: tuple[str, ...]
+
+
+_WIDGET_ARCHETYPES: tuple[_WidgetArchetype, ...] = (
+    _WidgetArchetype(
+        name="red_close",
+        rgb_min=(185, 20, 20),
+        rgb_max=(255, 78, 78),
+        w_range=(0.06, 0.14),
+        h_range=(0.06, 0.12),
+        theme_filter="any",
+        queries=(
+            "red close button",
+            "close button",
+            "red button",
+            "red close danger button",
+            "click red close button",
+            "stop error red button",
+            "window close button",
+            "delete red button",
+            "top right red close button",
+        ),
+    ),
+    _WidgetArchetype(
+        name="green_confirm",
+        rgb_min=(20, 150, 35),
+        rgb_max=(85, 230, 105),
+        w_range=(0.08, 0.18),
+        h_range=(0.06, 0.12),
+        theme_filter="any",
+        queries=(
+            "green confirm button",
+            "green submit button",
+            "green confirm submit button",
+            "green submit confirm button",
+            "confirm button",
+            "submit button",
+            "green play button",
+            "click green confirm button",
+            "green accept ok button",
+            "save green button",
+        ),
+    ),
+    _WidgetArchetype(
+        name="blue_primary",
+        rgb_min=(20, 80, 195),
+        rgb_max=(90, 155, 255),
+        w_range=(0.09, 0.20),
+        h_range=(0.06, 0.12),
+        theme_filter="any",
+        queries=(
+            "blue primary action button",
+            "blue primary button",
+            "blue action button",
+            "blue button",
+            "primary button",
+            "blue link button",
+            "click blue primary button",
+            "blue send next button",
+            "blue info button",
+        ),
+    ),
+    _WidgetArchetype(
+        name="bright_search",
+        rgb_min=(228, 232, 236),
+        rgb_max=(255, 255, 255),
+        w_range=(0.18, 0.36),
+        h_range=(0.06, 0.11),
+        theme_filter="dark_bg",
+        queries=(
+            "bright white search bar",
+            "bright white search bar input",
+            "white search bar",
+            "search bar",
+            "bright search bar",
+            "white search input box",
+            "light input bar",
+            "bright white button",
+            "search input box",
+        ),
+    ),
+    _WidgetArchetype(
+        name="dark_search",
+        rgb_min=(25, 28, 35),
+        rgb_max=(72, 78, 92),
+        w_range=(0.18, 0.36),
+        h_range=(0.06, 0.11),
+        theme_filter="light_bg",
+        queries=(
+            "dark search bar",
+            "dark search bar input box",
+            "dark input box",
+            "dark search box",
+            "dark search input",
+            "black search bar",
+            "dark input field",
+        ),
+    ),
+    _WidgetArchetype(
+        name="yellow_warning",
+        rgb_min=(210, 170, 15),
+        rgb_max=(255, 225, 70),
+        w_range=(0.07, 0.16),
+        h_range=(0.06, 0.12),
+        theme_filter="any",
+        queries=(
+            "yellow warning badge",
+            "yellow badge",
+            "warning badge",
+            "yellow alert button",
+            "yellow button",
+            "amber warning icon",
+            "yellow star badge",
+        ),
+    ),
+    _WidgetArchetype(
+        name="orange_icon",
+        rgb_min=(220, 100, 15),
+        rgb_max=(255, 150, 55),
+        w_range=(0.06, 0.14),
+        h_range=(0.06, 0.11),
+        theme_filter="any",
+        queries=(
+            "orange icon",
+            "orange button",
+            "orange notification badge",
+            "orange accent button",
+        ),
+    ),
+    _WidgetArchetype(
+        name="purple_badge",
+        rgb_min=(125, 45, 195),
+        rgb_max=(190, 105, 250),
+        w_range=(0.07, 0.16),
+        h_range=(0.06, 0.12),
+        theme_filter="any",
+        queries=(
+            "purple button",
+            "purple badge",
+            "violet icon",
+            "purple settings button",
+        ),
+    ),
+    _WidgetArchetype(
+        name="cyan_toggle",
+        rgb_min=(15, 180, 195),
+        rgb_max=(80, 235, 245),
+        w_range=(0.07, 0.16),
+        h_range=(0.06, 0.11),
+        theme_filter="any",
+        queries=(
+            "cyan toggle",
+            "cyan button",
+            "teal icon",
+            "cyan refresh button",
+        ),
+    ),
+)
+
+
+class ProceduralDesktopGuiDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
+    """Procedural desktop UI grounding dataset synthesized at `256x256` ImageNet-normalized RGB.
+
+    Matches `SafetensorsVJepa2Encoder::encode_frame` directly so the trained `VJepa2DecisionHead`
+    has zero domain gap between CUDA training and pure-Rust runtime inference.
+    """
+
+    def __init__(
+        self,
+        num_samples: int = 8192,
+        image_size: int = IMAGE_SIZE,
+        query_dim: int = QUERY_DIM,
+        seed: int = 42,
+    ) -> None:
+        self.num_samples = num_samples
+        self.image_size = image_size
+        self.query_dim = query_dim
+        self.seed = seed
+        self._mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(3, 1, 1)
+        self._std = torch.tensor(IMAGENET_STD, dtype=torch.float32).view(3, 1, 1)
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        rng = random.Random(self.seed * 1_000_003 + index)
+        size = self.image_size
+
+        is_dark = rng.random() < 0.55
+        if is_dark:
+            bg_r = rng.randint(14, 42)
+            bg_g = rng.randint(16, 46)
+            bg_b = rng.randint(20, 56)
+            theme = "dark_bg"
+        else:
+            bg_r = rng.randint(220, 248)
+            bg_g = rng.randint(222, 250)
+            bg_b = rng.randint(226, 252)
+            theme = "light_bg"
+
+        img = torch.empty((3, size, size), dtype=torch.float32)
+        img[0].fill_(bg_r / 255.0)
+        img[1].fill_(bg_g / 255.0)
+        img[2].fill_(bg_b / 255.0)
+
+        # Optional subtle top bar or sidebar chrome for realistic desktop structure.
+        if rng.random() < 0.35:
+            bar_h = rng.randint(10, 24)
+            delta = rng.randint(8, 18) if is_dark else -rng.randint(8, 18)
+            img[0, :bar_h, :] = max(0, min(255, bg_r + delta)) / 255.0
+            img[1, :bar_h, :] = max(0, min(255, bg_g + delta)) / 255.0
+            img[2, :bar_h, :] = max(0, min(255, bg_b + delta)) / 255.0
+
+        eligible = [
+            a for a in _WIDGET_ARCHETYPES
+            if a.theme_filter == "any" or a.theme_filter == theme
+        ]
+        num_widgets = rng.randint(3, min(6, len(eligible)))
+        chosen = rng.sample(eligible, k=num_widgets)
+
+        placed: list[tuple[_WidgetArchetype, float, float, int, int, int, int]] = []
+        for arch in chosen:
+            w_frac = rng.uniform(*arch.w_range)
+            h_frac = rng.uniform(*arch.h_range)
+            w_px = max(10, int(round(w_frac * size)))
+            h_px = max(10, int(round(h_frac * size)))
+            margin_x = w_px // 2 + 4
+            margin_y = h_px // 2 + 4
+
+            for _attempt in range(25):
+                cx_px = rng.randint(margin_x, size - margin_x - 1)
+                cy_px = rng.randint(margin_y, size - margin_y - 1)
+                x0 = cx_px - w_px // 2
+                x1 = x0 + w_px
+                y0 = cy_px - h_px // 2
+                y1 = y0 + h_px
+
+                # Reject overlaps with already-placed widgets (with 6px padding).
+                overlaps = False
+                for _, _, _, px0, py0, px1, py1 in placed:
+                    if not (x1 + 6 <= px0 or px1 + 6 <= x0 or y1 + 6 <= py0 or py1 + 6 <= y0):
+                        overlaps = True
+                        break
+                if not overlaps:
+                    r = rng.randint(arch.rgb_min[0], arch.rgb_max[0]) / 255.0
+                    g = rng.randint(arch.rgb_min[1], arch.rgb_max[1]) / 255.0
+                    b = rng.randint(arch.rgb_min[2], arch.rgb_max[2]) / 255.0
+                    img[0, y0:y1, x0:x1] = r
+                    img[1, y0:y1, x0:x1] = g
+                    img[2, y0:y1, x0:x1] = b
+
+                    # Optional subtle 1-2px border matching realistic UI widgets.
+                    if rng.random() < 0.5:
+                        br = min(1.0, r + 0.15) if is_dark else max(0.0, r - 0.15)
+                        bg_c = min(1.0, g + 0.15) if is_dark else max(0.0, g - 0.15)
+                        bb = min(1.0, b + 0.15) if is_dark else max(0.0, b - 0.15)
+                        bw = 1
+                        img[0, y0 : y0 + bw, x0:x1] = br
+                        img[1, y0 : y0 + bw, x0:x1] = bg_c
+                        img[2, y0 : y0 + bw, x0:x1] = bb
+                        img[0, y1 - bw : y1, x0:x1] = br
+                        img[1, y1 - bw : y1, x0:x1] = bg_c
+                        img[2, y1 - bw : y1, x0:x1] = bb
+                        img[0, y0:y1, x0 : x0 + bw] = br
+                        img[1, y0:y1, x0 : x0 + bw] = bg_c
+                        img[2, y0:y1, x0 : x0 + bw] = bb
+                        img[0, y0:y1, x1 - bw : x1] = br
+                        img[1, y0:y1, x1 - bw : x1] = bg_c
+                        img[2, y0:y1, x1 - bw : x1] = bb
+
+                    u = (0.5 * (x0 + x1)) / float(size)
+                    v = (0.5 * (y0 + y1)) / float(size)
+                    placed.append((arch, u, v, x0, y0, x1, y1))
+                    break
+
+        target_arch, target_u, target_v, *_ = placed[0]
+        query_text = rng.choice(target_arch.queries)
+        query_vec = encode_query_features(query_text, dim=self.query_dim)
+        target_uv = torch.tensor([target_u, target_v], dtype=torch.float32)
+
+        img = (img - self._mean) / self._std
+        return img, query_vec, target_uv
 
 
 class SyntheticPatchDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
@@ -462,6 +790,162 @@ class SyntheticPatchDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tens
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.patches[index], self.queries[index], self.targets[index]
+
+
+class CollapsedPatchProjEncoder(nn.Module):
+    """Frozen collapsed V-JEPA 2 patch-embedding projection (`[1024, 3, 16, 16]`).
+
+    Matches `SafetensorsVJepa2Encoder::encode_frame` in `src/jepa.rs` 1:1 so patch
+    tokens during CUDA training are bit-identical to pure-Rust runtime inference.
+    """
+
+    def __init__(
+        self,
+        weight_4d: torch.Tensor,
+        bias_1d: torch.Tensor | None = None,
+        patch_size: int = 16,
+    ) -> None:
+        super().__init__()
+        if weight_4d.ndim == 5:
+            # Collapse Conv3d [H, 3, T, P, P] across temporal tubelet dim=2.
+            weight_4d = weight_4d.to(torch.float32).sum(dim=2)
+        if weight_4d.ndim != 4:
+            raise ValueError(f"Expected 4D or 5D patch projection weight, got shape {tuple(weight_4d.shape)}")
+        # Quantize-dequantize through float16 so CUDA training features match
+        # the bundled F16 weights decoded by Rust `SafetensorsVJepa2Encoder`.
+        w_f16_rt = weight_4d.detach().to(torch.float16).to(torch.float32).contiguous()
+        self.register_buffer("weight", w_f16_rt)
+        if bias_1d is not None:
+            self.register_buffer("bias", bias_1d.detach().to(torch.float32).contiguous())
+        else:
+            self.register_buffer("bias", torch.zeros(w_f16_rt.shape[0], dtype=torch.float32))
+        self.patch_size = patch_size
+
+    @torch.no_grad()
+    def forward(self, images_nchw: torch.Tensor) -> torch.Tensor:
+        """Project `(B, 3, 256, 256)` ImageNet-normalized images -> `(B, 256, 1024)` FP32 patches."""
+        out = F.conv2d(
+            images_nchw.to(device=self.weight.device, dtype=torch.float32),
+            self.weight,
+            self.bias,
+            stride=self.patch_size,
+        )
+        return out.flatten(2).transpose(1, 2).contiguous()
+
+    def export_bundled_state_dict(self) -> dict[str, torch.Tensor]:
+        """Export collapsed F16 weight + F32 bias under the exact V-JEPA 2 keys."""
+        return {
+            VJEPA2_PATCH_WEIGHT_KEY: self.weight.detach().to(device="cpu", dtype=torch.float16).contiguous(),
+            VJEPA2_PATCH_BIAS_KEY: self.bias.detach().to(device="cpu", dtype=torch.float32).contiguous(),
+        }
+
+
+def _decode_safetensors_raw(raw: bytes, dtype_str: str, shape: list[int]) -> torch.Tensor:
+    dtype_map = {
+        "F32": torch.float32,
+        "F16": torch.float16,
+        "BF16": torch.bfloat16,
+    }
+    if dtype_str not in dtype_map:
+        raise ValueError(f"Unsupported safetensors dtype {dtype_str!r}")
+    t = torch.frombuffer(bytearray(raw), dtype=dtype_map[dtype_str]).reshape(shape)
+    return t.to(torch.float32).clone()
+
+
+def _fetch_hf_patch_proj_via_range(model_id: str) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fetch ONLY `encoder.embeddings.patch_embeddings.proj.{weight,bias}` (~6.3 MB) via HTTP Range."""
+    url = f"https://huggingface.co/{model_id}/resolve/main/model.safetensors"
+    headers = {"User-Agent": "palito-dive/0.1"}
+
+    req0 = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-7"})
+    with urllib.request.urlopen(req0, timeout=20) as resp:
+        final_url = resp.geturl()
+        header_len = struct.unpack("<Q", resp.read())[0]
+
+    req1 = urllib.request.Request(final_url, headers={**headers, "Range": f"bytes=8-{8 + header_len - 1}"})
+    with urllib.request.urlopen(req1, timeout=20) as resp:
+        header = json.loads(resp.read().decode("utf-8"))
+
+    if VJEPA2_PATCH_WEIGHT_KEY not in header:
+        raise KeyError(f"{VJEPA2_PATCH_WEIGHT_KEY!r} not found in {model_id}/model.safetensors")
+
+    data_base = 8 + header_len
+    w_meta = header[VJEPA2_PATCH_WEIGHT_KEY]
+    w_start, w_end = w_meta["data_offsets"]
+    req_w = urllib.request.Request(
+        final_url,
+        headers={**headers, "Range": f"bytes={data_base + w_start}-{data_base + w_end - 1}"},
+    )
+    with urllib.request.urlopen(req_w, timeout=30) as resp:
+        w_bytes = resp.read()
+    weight = _decode_safetensors_raw(w_bytes, w_meta["dtype"], w_meta["shape"])
+
+    bias: torch.Tensor | None = None
+    if VJEPA2_PATCH_BIAS_KEY in header:
+        b_meta = header[VJEPA2_PATCH_BIAS_KEY]
+        b_start, b_end = b_meta["data_offsets"]
+        req_b = urllib.request.Request(
+            final_url,
+            headers={**headers, "Range": f"bytes={data_base + b_start}-{data_base + b_end - 1}"},
+        )
+        with urllib.request.urlopen(req_b, timeout=20) as resp:
+            b_bytes = resp.read()
+        bias = _decode_safetensors_raw(b_bytes, b_meta["dtype"], b_meta["shape"])
+
+    return weight, bias
+
+
+def _build_offline_gabor_color_patch_proj(
+    hidden_size: int = PATCH_DIM,
+    patch_size: int = 16,
+    seed: int = 2026,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Deterministic orthogonal Gabor + color/contrast Conv2d bank fallback when offline."""
+    gen = torch.Generator().manual_seed(seed)
+    weight = torch.randn(hidden_size, 3, patch_size, patch_size, generator=gen) * 0.04
+    # Dedicated clean color/luminance mean & gradient basis in the first 32 channels.
+    ys = torch.linspace(-1.0, 1.0, patch_size).view(patch_size, 1).expand(patch_size, patch_size)
+    xs = torch.linspace(-1.0, 1.0, patch_size).view(1, patch_size).expand(patch_size, patch_size)
+    inv_area = 1.0 / float(patch_size * patch_size)
+    for c in range(3):
+        weight[c].zero_()
+        weight[c, c].fill_(inv_area)
+        weight[3 + c].zero_()
+        weight[3 + c, c] = xs * inv_area
+        weight[6 + c].zero_()
+        weight[6 + c, c] = ys * inv_area
+    bias = torch.zeros(hidden_size, dtype=torch.float32)
+    return weight, bias
+
+
+def load_vjepa2_patch_proj_weights(
+    model_id: str,
+    device: torch.device,
+) -> tuple[CollapsedPatchProjEncoder, str]:
+    """Load collapsed V-JEPA 2 patch-embedding projection from local file, HF HTTP Range, or offline fallback."""
+    local_path = Path(model_id)
+    local_sf = local_path / "model.safetensors" if local_path.is_dir() else local_path
+    if local_sf.is_file() and local_sf.suffix == ".safetensors":
+        from safetensors import safe_open
+
+        with safe_open(str(local_sf), framework="pt", device="cpu") as f:
+            weight = f.get_tensor(VJEPA2_PATCH_WEIGHT_KEY).to(torch.float32)
+            bias = f.get_tensor(VJEPA2_PATCH_BIAS_KEY).to(torch.float32) if VJEPA2_PATCH_BIAS_KEY in f.keys() else None
+        enc = CollapsedPatchProjEncoder(weight, bias).to(device=device)
+        return enc, f"local:{local_sf}"
+
+    try:
+        weight, bias = _fetch_hf_patch_proj_via_range(model_id)
+        enc = CollapsedPatchProjEncoder(weight, bias).to(device=device)
+        return enc, f"hf-range:{model_id}"
+    except Exception as exc:
+        print(
+            f"[vjepa-head] Warning: HF HTTP Range fetch for {model_id} failed ({exc}); "
+            "falling back to deterministic offline Gabor/color patch projection."
+        )
+        weight, bias = _build_offline_gabor_color_patch_proj()
+        enc = CollapsedPatchProjEncoder(weight, bias).to(device=device)
+        return enc, "offline-gabor-color"
 
 
 def load_frozen_vjepa2_backbone(
@@ -551,14 +1035,18 @@ def save_decision_head_safetensors(
     head: VJepa2DecisionHead,
     output_path: Path,
     model_id: str,
+    patch_proj_encoder: CollapsedPatchProjEncoder | None = None,
+    patch_proj_source: str | None = None,
 ) -> None:
-    """Export `head.patch_proj.*` and `head.query_proj.*` via `safetensors.torch.save_file`."""
+    """Export `head.*` (and optionally bundled F16 patch projection) via `safetensors.torch.save_file`."""
     from safetensors.torch import save_file
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tensors = head.export_state_dict()
     metadata = {
-        "format": "palito-vjepa2-decision-head-v1",
+        "format": "palito-vjepa2-bundled-decision-head-v1"
+        if patch_proj_encoder is not None
+        else "palito-vjepa2-decision-head-v1",
         "backbone": model_id,
         "grid_h": str(head.grid_h),
         "grid_w": str(head.grid_w),
@@ -566,6 +1054,11 @@ def save_decision_head_safetensors(
         "query_dim": str(head.query_dim),
         "hidden_dim": str(head.hidden_dim),
     }
+    if patch_proj_encoder is not None:
+        tensors.update(patch_proj_encoder.export_bundled_state_dict())
+        metadata["bundled_patch_proj"] = "true"
+        if patch_proj_source:
+            metadata["patch_proj_source"] = patch_proj_source
     save_file(tensors, str(output_path), metadata=metadata)
 
 
@@ -606,7 +1099,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Path(s) to palito-dive --record trajectory.jsonl or ScreenSpot/OS-Atlas "
-            "JSONL files (or directories containing them). Not required with --smoke-test."
+            "JSONL files (or directories containing them). Not required with --smoke-test "
+            "or --procedural-gui-samples."
         ),
     )
     parser.add_argument(
@@ -620,6 +1114,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=DEFAULT_OUTPUT_PATH,
         help=f"Destination safetensors path (default: {DEFAULT_OUTPUT_PATH}).",
+    )
+    parser.add_argument(
+        "--patch-proj-only",
+        action="store_true",
+        help=(
+            "Extract 16x16 patch tokens using ONLY the collapsed V-JEPA 2 Conv3d->Conv2d "
+            "patch projection (matching Rust SafetensorsVJepa2Encoder::encode_frame 1:1)."
+        ),
+    )
+    parser.add_argument(
+        "--bundle-patch-proj",
+        action="store_true",
+        help=(
+            "Bundle F16 collapsed encoder.embeddings.patch_embeddings.proj.{weight,bias} "
+            "alongside head.{patch_proj,query_proj}.* into a single standalone .safetensors."
+        ),
+    )
+    parser.add_argument(
+        "--procedural-gui-samples",
+        type=int,
+        default=0,
+        help="Number of procedural desktop UI grounding samples to synthesize (default: 0).",
+    )
+    parser.add_argument(
+        "--attn-ce-weight",
+        type=float,
+        default=0.25,
+        help="Auxiliary target-patch cross-entropy weight alongside SmoothL1Loss (default: 0.25).",
     )
     parser.add_argument(
         "--smoke-test",
@@ -663,13 +1185,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if not args.smoke_test and not args.data:
-        raise SystemExit("error: --data is required unless --smoke-test is set.")
+    if not args.smoke_test and not args.data and args.procedural_gui_samples <= 0:
+        raise SystemExit(
+            "error: --data or --procedural-gui-samples > 0 is required unless --smoke-test is set."
+        )
+
+    # Procedural desktop GUI mode always uses collapsed patch-projection mode matching Rust runtime.
+    use_patch_proj_only = args.patch_proj_only or (args.procedural_gui_samples > 0 and not args.smoke_test)
 
     set_seed(args.seed)
-    device = resolve_device(args.device, smoke_test=args.smoke_test)
+    device = resolve_device(args.device, smoke_test=args.smoke_test or use_patch_proj_only)
 
     backbone: nn.Module | None = None
+    patch_proj_encoder: CollapsedPatchProjEncoder | None = None
+    patch_proj_source: str | None = None
+
     if args.smoke_test:
         dataset: Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = SyntheticPatchDataset(
             num_samples=args.smoke_samples,
@@ -684,16 +1214,45 @@ def main(argv: list[str] | None = None) -> int:
             f"{GRID_H}x{GRID_W}x{PATCH_DIM} patch grids on {device}."
         )
     else:
-        samples = load_grounding_samples(
-            args.data,
-            image_root=args.image_root,
-            max_samples=args.max_samples,
-        )
-        if not samples:
-            raise SystemExit("error: no valid grounding samples found in --data.")
-        dataset = GroundingImageDataset(samples)
-        print(f"[vjepa-head] Loading frozen {args.model_id} in bfloat16 on {device}...")
-        backbone = load_frozen_vjepa2_backbone(args.model_id, device=device)
+        datasets: list[Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = []
+        if args.data:
+            samples = load_grounding_samples(
+                args.data,
+                image_root=args.image_root,
+                max_samples=args.max_samples,
+            )
+            if samples:
+                datasets.append(
+                    GroundingImageDataset(
+                        samples,
+                        patch_proj_only=use_patch_proj_only,
+                    )
+                )
+        if args.procedural_gui_samples > 0:
+            datasets.append(
+                ProceduralDesktopGuiDataset(
+                    num_samples=args.procedural_gui_samples,
+                    image_size=IMAGE_SIZE,
+                    query_dim=QUERY_DIM,
+                    seed=args.seed,
+                )
+            )
+        if not datasets:
+            raise SystemExit("error: no valid grounding samples found in --data or --procedural-gui-samples.")
+        dataset = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
+
+        if use_patch_proj_only:
+            patch_proj_encoder, patch_proj_source = load_vjepa2_patch_proj_weights(
+                args.model_id,
+                device=device,
+            )
+            print(
+                f"[vjepa-head] Loaded collapsed V-JEPA 2 patch projection ({patch_proj_source}) "
+                f"on {device} for {len(dataset)} samples."
+            )
+        else:
+            print(f"[vjepa-head] Loading frozen {args.model_id} in bfloat16 on {device}...")
+            backbone = load_frozen_vjepa2_backbone(args.model_id, device=device)
 
     loader = DataLoader(
         dataset,
@@ -734,6 +1293,8 @@ def main(argv: list[str] | None = None) -> int:
         head.train()
         epoch_loss = 0.0
         epoch_l1_1000 = 0.0
+        epoch_hits_120 = 0
+        epoch_total = 0
         num_batches = 0
 
         for batch_x, query_vec, target_uv in loader:
@@ -742,6 +1303,8 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.smoke_test:
                 patch_tokens = batch_x.to(device=device, dtype=torch.float32, non_blocking=True)
+            elif patch_proj_encoder is not None:
+                patch_tokens = patch_proj_encoder(batch_x.to(device=device, non_blocking=True))
             else:
                 assert backbone is not None
                 patch_tokens = extract_vjepa2_patch_grid(
@@ -752,8 +1315,16 @@ def main(argv: list[str] | None = None) -> int:
                     grid_w=GRID_W,
                 )
 
-            pred_uv, _attn = head(patch_tokens, query_vec)
+            pred_uv, attn = head(patch_tokens, query_vec)
             loss = criterion(pred_uv, target_uv)
+
+            if args.attn_ce_weight > 0.0:
+                gx = torch.clamp((target_uv[:, 0] * float(GRID_W)).long(), 0, GRID_W - 1)
+                gy = torch.clamp((target_uv[:, 1] * float(GRID_H)).long(), 0, GRID_H - 1)
+                target_idx = gy * GRID_W + gx
+                target_prob = attn.gather(1, target_idx.unsqueeze(1)).squeeze(1).clamp(min=1e-7)
+                attn_ce = -torch.log(target_prob).mean()
+                loss = loss + args.attn_ce_weight * attn_ce
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -764,7 +1335,11 @@ def main(argv: list[str] | None = None) -> int:
             global_step += 1
             num_batches += 1
             loss_val = float(loss.item())
-            l1_1000 = float((pred_uv.detach() - target_uv).abs().mean().item() * NORMALIZED_MAX)
+            diff_1000 = (pred_uv.detach() - target_uv) * NORMALIZED_MAX
+            l1_1000 = float(diff_1000.abs().mean().item())
+            dist_1000 = torch.linalg.vector_norm(diff_1000, dim=-1)
+            epoch_hits_120 += int((dist_1000 <= 120.0).sum().item())
+            epoch_total += int(dist_1000.numel())
             epoch_loss += loss_val
             epoch_l1_1000 += l1_1000
 
@@ -777,13 +1352,24 @@ def main(argv: list[str] | None = None) -> int:
 
         mean_loss = epoch_loss / max(1, num_batches)
         mean_l1 = epoch_l1_1000 / max(1, num_batches)
+        acc_120 = 100.0 * float(epoch_hits_120) / float(max(1, epoch_total))
         print(
             f"[vjepa-head] Epoch {epoch}/{args.epochs} complete: "
-            f"mean_loss={mean_loss:.5f} mean_mae_1000={mean_l1:.1f}"
+            f"mean_loss={mean_loss:.5f} mean_mae_1000={mean_l1:.1f} acc@120={acc_120:.1f}%"
         )
 
-    save_decision_head_safetensors(head, args.output, model_id=args.model_id)
-    print(f"[vjepa-head] Exported decision head weights -> {args.output}")
+    bundle_enc = patch_proj_encoder if args.bundle_patch_proj else None
+    if args.bundle_patch_proj and bundle_enc is None:
+        bundle_enc, patch_proj_source = load_vjepa2_patch_proj_weights(args.model_id, device=torch.device("cpu"))
+    save_decision_head_safetensors(
+        head,
+        args.output,
+        model_id=args.model_id,
+        patch_proj_encoder=bundle_enc,
+        patch_proj_source=patch_proj_source,
+    )
+    size_mb = args.output.stat().st_size / (1024.0 * 1024.0)
+    print(f"[vjepa-head] Exported decision head weights -> {args.output} ({size_mb:.2f} MB)")
     return 0
 
 
