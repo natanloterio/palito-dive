@@ -46,6 +46,16 @@ pub trait JepaEncoder: Send + Sync {
     fn uses_soft_argmax(&self) -> bool {
         false
     }
+
+    /// Optional algebraically exact single-pass grounding shortcut that folds linear
+    /// projections into the query vector before scanning patches (`O(patches * patch_dim)`).
+    fn ground_fused(
+        &self,
+        _frame: &CapturedFrame,
+        _target_desc: &str,
+    ) -> Option<AgentResult<NormalizedCoord>> {
+        None
+    }
 }
 
 /// Single-pass non-autoregressive decision head that scores every patch in a [`PatchGrid`]
@@ -261,6 +271,9 @@ impl<E: JepaEncoder> Grounder for JepaDecisionGrounder<E> {
     ) -> AgentResult<NormalizedCoord> {
         if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
+        }
+        if let Some(res) = self.encoder.ground_fused(frame, &plan.target_desc) {
+            return res;
         }
         let grid = self.encoder.encode_frame(frame)?;
         let query = self.encoder.encode_query(&plan.target_desc, grid.dim);
@@ -1261,6 +1274,178 @@ impl JepaEncoder for SafetensorsVJepa2Encoder {
 
     fn uses_soft_argmax(&self) -> bool {
         self.has_decision_head()
+    }
+
+    fn ground_fused(
+        &self,
+        frame: &CapturedFrame,
+        target_desc: &str,
+    ) -> Option<AgentResult<NormalizedCoord>> {
+        let dh = self.decision_head.as_ref()?;
+        Some(self.ground_fused_with_head(frame, target_desc, dh))
+    }
+}
+
+impl SafetensorsVJepa2Encoder {
+    /// Algebraically exact single-pass grounding for linear `patch_embeddings.proj` +
+    /// `head.patch_proj` + `head.query_proj` + soft-argmax:
+    ///
+    /// Computes `u = W_p^T q_proj` and `w_eff = W_e^T u`, then scores each normalized patch
+    /// with a single `dot(patch, w_eff)` — ~200x fewer FLOPs than materializing `[256, 1024]`.
+    fn ground_fused_with_head(
+        &self,
+        frame: &CapturedFrame,
+        target_desc: &str,
+        dh: &TrainedDecisionHeadWeights,
+    ) -> AgentResult<NormalizedCoord> {
+        let frame_w = frame.width as usize;
+        let frame_h = frame.height as usize;
+        let expected_rgba = frame_w
+            .checked_mul(frame_h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| AgentError::InvalidAction("frame dimensions overflow".into()))?;
+        if frame_w == 0 || frame_h == 0 || frame.rgba.len() < expected_rgba {
+            return Err(AgentError::InvalidAction(format!(
+                "invalid RGBA frame {}x{} (buffer len {}, expected >= {expected_rgba})",
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            )));
+        }
+
+        let img_size = self.config.image_size;
+        let patch_size = self.config.patch_size;
+        let hidden_size = self.config.hidden_size;
+        let grid_size = self.grid_size;
+        let spatial = patch_size * patch_size;
+        let out_dim = dh.patch_proj.out_dim;
+
+        // 1. Project query: q_proj = W_q * q + b_q  [out_dim]
+        let raw_q = encode_query_features(target_desc, dh.query_proj.in_dim);
+        let mut q_proj = vec![0.0f32; out_dim];
+        dh.query_proj.project(&raw_q, &mut q_proj);
+
+        // 2. Fold patch_proj^T: u = W_p^T * q_proj  [hidden_size]
+        let mut u = vec![0.0f32; hidden_size];
+        for (o, &q_val) in q_proj.iter().enumerate() {
+            if q_val == 0.0 {
+                continue;
+            }
+            let row = &dh.patch_proj.weight[o * hidden_size..(o + 1) * hidden_size];
+            for (dst, &w) in u.iter_mut().zip(row.iter()) {
+                *dst += q_val * w;
+            }
+        }
+
+        // 3. Fold patch_embeddings.proj^T: w_eff = W_e^T * u  [patch_input_dim]
+        let mut w_eff = vec![0.0f32; self.patch_input_dim];
+        for (h, &u_val) in u.iter().enumerate() {
+            if u_val == 0.0 {
+                continue;
+            }
+            let row = &self.proj_weight[h * self.patch_input_dim..(h + 1) * self.patch_input_dim];
+            for (dst, &w) in w_eff.iter_mut().zip(row.iter()) {
+                *dst += u_val * w;
+            }
+        }
+
+        // Constant bias dot term (identical across all patches, preserved for exact logit parity).
+        let b_e_dot = self
+            .proj_bias
+            .as_ref()
+            .map_or(0.0f32, |b| dot_f32(b, &u));
+        let b_p_dot = dh
+            .patch_proj
+            .bias
+            .as_ref()
+            .map_or(0.0f32, |b| dot_f32(b, &q_proj));
+        let bias_const = b_e_dot + b_p_dot;
+
+        // 4. Precompute nearest-neighbor source pixel offsets matching `encode_frame`.
+        let mut src_x = Vec::with_capacity(img_size);
+        let mut src_y = Vec::with_capacity(img_size);
+        for x in 0..img_size {
+            src_x.push(((x * frame_w) / img_size).min(frame_w - 1) * 4);
+        }
+        for y in 0..img_size {
+            src_y.push(((y * frame_h) / img_size).min(frame_h - 1) * frame_w * 4);
+        }
+
+        // 5. Score every patch in one pass and compute soft-argmax `(u, v)`.
+        let patch_count = grid_size * grid_size;
+        let inv_scale = 1.0f32 / (out_dim as f32).sqrt();
+        let inv_255 = 1.0f32 / 255.0;
+        let mut logits = Vec::with_capacity(patch_count);
+        let mut max_logit = f32::NEG_INFINITY;
+
+        let w_r = &w_eff[..spatial];
+        let w_g = &w_eff[spatial..2 * spatial];
+        let w_b = &w_eff[2 * spatial..3 * spatial];
+
+        for gy in 0..grid_size {
+            let py_base = gy * patch_size;
+            for gx in 0..grid_size {
+                let px_base = gx * patch_size;
+                let mut dot = bias_const;
+                for py in 0..patch_size {
+                    let row_offset = src_y[py_base + py];
+                    let dst_row = py * patch_size;
+                    for px in 0..patch_size {
+                        let idx = row_offset + src_x[px_base + px];
+                        let r = (frame.rgba[idx] as f32 * inv_255 - IMAGENET_MEAN[0])
+                            * IMAGENET_INV_STD[0];
+                        let g = (frame.rgba[idx + 1] as f32 * inv_255 - IMAGENET_MEAN[1])
+                            * IMAGENET_INV_STD[1];
+                        let b = (frame.rgba[idx + 2] as f32 * inv_255 - IMAGENET_MEAN[2])
+                            * IMAGENET_INV_STD[2];
+                        let s = dst_row + px;
+                        dot += r * w_r[s] + g * w_g[s] + b * w_b[s];
+                    }
+                }
+                let logit = dot * inv_scale;
+                if !logit.is_finite() {
+                    return Err(AgentError::InvalidAction(
+                        "JEPA decision head produced non-finite attention scores".into(),
+                    ));
+                }
+                if logit > max_logit {
+                    max_logit = logit;
+                }
+                logits.push(logit);
+            }
+        }
+
+        let mut weight_sum = 0.0f64;
+        let mut u_sum = 0.0f64;
+        let mut v_sum = 0.0f64;
+        let inv_grid = 1.0 / (grid_size as f64);
+
+        for gy in 0..grid_size {
+            let v_center = (gy as f64 + 0.5) * inv_grid;
+            let row_base = gy * grid_size;
+            for gx in 0..grid_size {
+                let w = ((logits[row_base + gx] - max_logit) as f64).exp();
+                let u_center = (gx as f64 + 0.5) * inv_grid;
+                weight_sum += w;
+                u_sum += w * u_center;
+                v_sum += w * v_center;
+            }
+        }
+
+        if !weight_sum.is_finite() || weight_sum <= 0.0 {
+            return Err(AgentError::InvalidAction(
+                "JEPA decision head produced degenerate softmax weights".into(),
+            ));
+        }
+
+        let max_norm = NORMALIZED_MAX as f64;
+        let u_coord = ((u_sum / weight_sum) * max_norm)
+            .round()
+            .clamp(0.0, max_norm) as u16;
+        let v_coord = ((v_sum / weight_sum) * max_norm)
+            .round()
+            .clamp(0.0, max_norm) as u16;
+        Ok(NormalizedCoord::clamped(u_coord, v_coord))
     }
 }
 
