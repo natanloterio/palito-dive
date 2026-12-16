@@ -274,17 +274,27 @@ fn coord_json_schema() -> JsonSchema {
     .expect("GroundedPoint JSON schema must be valid")
 }
 
+/// Default maximum width (`1280`, 720p) for VLM image inputs.
+pub const DEFAULT_VLM_MAX_WIDTH: u32 = 1280;
+
+/// Default maximum height (`720`, 720p) for VLM image inputs.
+pub const DEFAULT_VLM_MAX_HEIGHT: u32 = 720;
+
 fn maybe_attach_frame_image(
     mut request: LlmRequest,
     vision_capable: bool,
     frame: &CapturedFrame,
 ) -> LlmRequest {
-    if vision_capable && let Some(data) = frame_rgba_to_rgb(frame) {
-        request = request.with_image(ImageInput::RawRgb {
-            width: frame.width,
-            height: frame.height,
-            data,
-        });
+    if vision_capable {
+        let (width, height, data) =
+            downscale_rgba_for_vlm(frame, DEFAULT_VLM_MAX_WIDTH, DEFAULT_VLM_MAX_HEIGHT);
+        if width > 0 && height > 0 && !data.is_empty() {
+            request = request.with_image(ImageInput::RawRgb {
+                width,
+                height,
+                data: Arc::from(data),
+            });
+        }
     }
     request
 }
@@ -618,6 +628,97 @@ pub fn frame_rgba_to_rgb(frame: &CapturedFrame) -> Option<Arc<[u8]>> {
         rgb.push(px[2]);
     }
     Some(Arc::from(rgb))
+}
+
+/// Downscale `frame.rgba` into tightly-packed RGB8 (`3 bytes/pixel`) preserving aspect ratio
+/// so `out_w <= max_w` and `out_h <= max_h`.
+///
+/// - If `frame.width <= max_w && frame.height <= max_h`, strips alpha to RGB without resizing
+///   (so `512x512` fine crops pass through at native 1:1 resolution).
+/// - If `frame` exceeds `max_w x max_h` (e.g. 4K `3840x2160` -> `1280x720`), performs bilinear
+///   downscaling into tightly-packed RGB8.
+/// - Returns `(0, 0, Vec::new())` if dimensions are zero or `frame.rgba` is truncated.
+pub fn downscale_rgba_for_vlm(frame: &CapturedFrame, max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
+    if frame.width == 0 || frame.height == 0 || max_w == 0 || max_h == 0 {
+        return (0, 0, Vec::new());
+    }
+    let Some(pixel_count) = (frame.width as usize).checked_mul(frame.height as usize) else {
+        return (0, 0, Vec::new());
+    };
+    let Some(expected_rgba) = pixel_count.checked_mul(4) else {
+        return (0, 0, Vec::new());
+    };
+    if frame.rgba.len() < expected_rgba {
+        return (0, 0, Vec::new());
+    }
+
+    let rgba = &frame.rgba[..expected_rgba];
+
+    // Fast path: already within bounds — strip alpha without resizing.
+    if frame.width <= max_w && frame.height <= max_h {
+        let mut rgb = Vec::with_capacity(pixel_count * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        return (frame.width, frame.height, rgb);
+    }
+
+    let scale_w = max_w as f64 / frame.width as f64;
+    let scale_h = max_h as f64 / frame.height as f64;
+    let scale = scale_w.min(scale_h);
+    let out_w = ((frame.width as f64 * scale).round() as u32).clamp(1, max_w);
+    let out_h = ((frame.height as f64 * scale).round() as u32).clamp(1, max_h);
+
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let dst_w = out_w as usize;
+    let dst_h = out_h as usize;
+    let mut rgb = Vec::with_capacity(dst_w * dst_h * 3);
+
+    let x_ratio = src_w as f32 / dst_w as f32;
+    let y_ratio = src_h as f32 / dst_h as f32;
+    let max_sx = src_w - 1;
+    let max_sy = src_h - 1;
+
+    let mut x_map = Vec::with_capacity(dst_w);
+    for dx in 0..dst_w {
+        let sx = ((dx as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, max_sx as f32);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(max_sx);
+        let wx = ((sx - x0 as f32) * 256.0).round() as u32;
+        x_map.push((x0 * 4, x1 * 4, wx));
+    }
+
+    let row_stride = src_w * 4;
+    for dy in 0..dst_h {
+        let sy = ((dy as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, max_sy as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(max_sy);
+        let wy = ((sy - y0 as f32) * 256.0).round() as u32;
+        let inv_wy = 256 - wy;
+
+        let row0 = &rgba[y0 * row_stride..(y0 + 1) * row_stride];
+        let row1 = &rgba[y1 * row_stride..(y1 + 1) * row_stride];
+
+        for &(x0, x1, wx) in &x_map {
+            let inv_wx = 256 - wx;
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+            for c in 0..3 {
+                let v = row0[x0 + c] as u32 * w00
+                    + row0[x1 + c] as u32 * w10
+                    + row1[x0 + c] as u32 * w01
+                    + row1[x1 + c] as u32 * w11;
+                rgb.push(((v + 32768) >> 16) as u8);
+            }
+        }
+    }
+
+    (out_w, out_h, rgb)
 }
 
 /// Compute the fraction of changed pixels in `[0.0, 1.0]` between two captured RGBA8 frames.

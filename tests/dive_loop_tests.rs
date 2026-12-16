@@ -7,7 +7,8 @@ use palito::manager::{
 use palito_dive::agent::{
     ActionSchema, AgentError, AgentResult, CropRect, DiveSession, DiveSessionConfig, Grounder,
     PlanStep, Planner, SessionStopReason, StopReason, TrajectoryEntry, UnifiedSingleModelAgent,
-    compute_crop_window, frame_diff_ratio, frame_rgba_to_rgb, reproject_crop_coord,
+    compute_crop_window, downscale_rgba_for_vlm, frame_diff_ratio, frame_rgba_to_rgb,
+    reproject_crop_coord,
 };
 use palito_dive::os::{
     CapturedFrame, KillSwitchFlag, MockOsAdapter, MouseButton, NormalizedCoord, OsAdapter,
@@ -1089,4 +1090,66 @@ fn test_debug_mode_runs_cleanly_on_multi_step_session() {
     assert_eq!(report.stop_reason, SessionStopReason::Completed);
     assert_eq!(report.steps_executed, 3);
     assert_eq!(os.recorded_actions().len(), 3);
+}
+
+#[test]
+fn test_downscale_rgba_for_vlm_4k_to_720p_and_512_crop_passthrough() {
+    // 1. Synthetic 4K (3840x2160) RGBA frame -> downscaled to 1280x720 RGB (1280 * 720 * 3 bytes).
+    let w_4k = 3840u32;
+    let h_4k = 2160u32;
+    let mut rgba_4k = vec![0u8; (w_4k as usize) * (h_4k as usize) * 4];
+    for px in rgba_4k.chunks_exact_mut(4) {
+        px[0] = 64;
+        px[1] = 128;
+        px[2] = 192;
+        px[3] = 255;
+    }
+    let frame_4k = CapturedFrame {
+        width: w_4k,
+        height: h_4k,
+        rgba: rgba_4k,
+        region: RegionRect {
+            x: 0.0,
+            y: 0.0,
+            width: w_4k as f64,
+            height: h_4k as f64,
+            scale: 2.0,
+        },
+        sequence: 1,
+    };
+
+    let (out_w, out_h, rgb_720p) = downscale_rgba_for_vlm(&frame_4k, 1280, 720);
+    assert_eq!((out_w, out_h), (1280, 720));
+    assert_eq!(rgb_720p.len(), 1280 * 720 * 3);
+    assert_eq!(&rgb_720p[0..3], &[64, 128, 192]);
+    assert_eq!(&rgb_720p[rgb_720p.len() - 3..], &[64, 128, 192]);
+
+    // 2. 512x512 fine crop stays at native 512x512 (no resizing, alpha stripped).
+    let w_crop = 512u32;
+    let h_crop = 512u32;
+    let mut rgba_crop = vec![0u8; (w_crop as usize) * (h_crop as usize) * 4];
+    for (i, px) in rgba_crop.chunks_exact_mut(4).enumerate() {
+        px[0] = (i % 251) as u8;
+        px[1] = ((i * 3) % 251) as u8;
+        px[2] = ((i * 7) % 251) as u8;
+        px[3] = 200;
+    }
+    let frame_crop = CapturedFrame {
+        width: w_crop,
+        height: h_crop,
+        rgba: rgba_crop,
+        region: RegionRect {
+            x: 100.0,
+            y: 100.0,
+            width: w_crop as f64,
+            height: h_crop as f64,
+            scale: 1.0,
+        },
+        sequence: 2,
+    };
+
+    let (crop_w, crop_h, rgb_crop) = downscale_rgba_for_vlm(&frame_crop, 1280, 720);
+    assert_eq!((crop_w, crop_h), (512, 512));
+    assert_eq!(rgb_crop.len(), 512 * 512 * 3);
+    assert_eq!(&rgb_crop[0..6], &[0, 0, 0, 1, 3, 7]);
 }
