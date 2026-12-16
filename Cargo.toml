@@ -9,6 +9,7 @@ default = []
 wayland = ["dep:ashpd", "dep:pipewire", "dep:reis", "dep:tokio"]
 mic = ["dep:cpal"]
 gui = ["dep:eframe"]
+cuda = ["palito/cuda"]
 live = ["wayland", "mic", "gui"]
 
 [dependencies]

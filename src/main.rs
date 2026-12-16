@@ -334,6 +334,7 @@ fn run_interactive_floating_island(
                         let ambient_rms = calib_rms_sum / calib_frames as f32;
                         let mut cfg = VadConfig::default();
                         cfg.energy_threshold = (ambient_rms * 2.2).max(0.02);
+                        cfg.hangover_frames = 20; // ~400 ms pause tolerance between words
                         println!(
                             "[palito-dive] mic noise floor calibrated: ambient_rms={ambient_rms:.4}, vad_threshold={:.4}",
                             cfg.energy_threshold
