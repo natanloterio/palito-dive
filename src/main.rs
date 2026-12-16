@@ -334,7 +334,7 @@ fn run_interactive_floating_island(
                     if calib_frames >= CALIB_TARGET_FRAMES {
                         let ambient_rms = calib_rms_sum / calib_frames as f32;
                         let mut cfg = VadConfig::default();
-                        cfg.energy_threshold = (ambient_rms * 2.2).max(0.02);
+                        cfg.energy_threshold = (ambient_rms * 2.2).clamp(0.02, 0.04);
                         cfg.hangover_frames = 20; // ~400 ms pause tolerance between words
                         println!(
                             "[palito-dive] mic noise floor calibrated: ambient_rms={ambient_rms:.4}, vad_threshold={:.4}",
@@ -383,6 +383,13 @@ fn run_interactive_floating_island(
                     if let Some(stt) = &stt_client {
                         utterance_pcm.extend_from_slice(&frame);
                         let pcm = std::mem::take(&mut utterance_pcm);
+                        // Ignore sub-0.6s clicks/breaths that trigger Whisper hallucinations.
+                        if pcm.len() < 9_600 {
+                            if !voice_island.is_busy() {
+                                voice_island.set_status("Listening...");
+                            }
+                            return;
+                        }
                         println!(
                             "[palito-dive] VAD: speech ended ({:.2}s, {} samples)",
                             pcm.len() as f32 / 16_000.0,
@@ -394,8 +401,10 @@ fn run_interactive_floating_island(
                         match stt.transcribe(&pcm, CancelFlag::new()) {
                             Ok(transcript) => {
                                 let text = transcript.text.trim().to_string();
+                                let alnum_len =
+                                    text.chars().filter(|c| c.is_alphanumeric()).count();
                                 println!("[palito-dive] voice transcript: '{text}'");
-                                if !text.is_empty() {
+                                if alnum_len >= 3 {
                                     voice_island.submit_command(text);
                                 } else if !voice_island.is_busy() {
                                     voice_island.set_status("Listening...");
