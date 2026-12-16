@@ -1,0 +1,123 @@
+# Example Palito model manifest for `palito-dive`.
+#
+# Usage:
+#   palito-dive --manifest palito.example.toml --instruction "click the save button"
+#   palito-dive --manifest palito.example.toml --profile compact_8gb --record ./runs/demo
+#   palito-dive --manifest palito.example.toml --profile dual_24gb --voice
+#
+# Model `source` values accept:
+#   - Built-in registry aliases:  registry:qwen3-vl-4b
+#   - Hugging Face repositories:  hf:org/repo:model-Q4_K_M.gguf
+#   - Local filesystem artifacts: file:///absolute/path/to/model.gguf
+
+manifest_version = 1
+
+[runtime]
+backend = "auto"
+device = 0
+desktop_vram_reserve_mb = 1024
+scratch_arena_mb = 512
+default_profile = "compact_8gb"
+
+# Compact single-model VLM used for both `planner` and `grounder` on 8-16 GB GPUs.
+[models.vlm_4b]
+kind = "vlm"
+source = "registry:qwen3-vl-4b"
+residency = "pinned_gpu"
+
+[models.vlm_4b.kv]
+context_tokens = 8192
+quant = "q8_0"
+
+[models.vlm_4b.vision]
+enabled = true
+max_pixels = 1003520
+
+# Dedicated high-reasoning planner LLM for 24 GB+ dual-model workstations.
+[models.planner_14b]
+kind = "llm"
+source = "registry:qwen3-14b"
+residency = "pinned_gpu"
+
+[models.planner_14b.kv]
+context_tokens = 16384
+quant = "q8_0"
+
+# Dedicated fast visual grounder VLM paired with `planner_14b`.
+[models.grounder_4b]
+kind = "vlm"
+source = "registry:qwen3-vl-4b"
+residency = "pinned_gpu"
+
+[models.grounder_4b.kv]
+context_tokens = 4096
+
+[models.grounder_4b.vision]
+enabled = true
+max_pixels = 1003520
+
+# Local speech-to-text model for `--voice` mode.
+[models.stt]
+kind = "stt"
+source = "registry:whisper-small"
+residency = "cpu_only"
+cpu_fallback = true
+
+[models.stt.audio]
+sample_rate = 16000
+
+# Local text-to-speech model for spoken confirmations in `--voice` mode.
+[models.tts]
+kind = "tts"
+source = "registry:kokoro-82m"
+residency = "cpu_only"
+cpu_fallback = true
+
+[models.tts.audio]
+sample_rate = 24000
+voice = "af_heart"
+
+# Default logical role bindings (single-model deduplication: planner + grounder share `vlm_4b`).
+[roles]
+planner = "vlm_4b"
+grounder = "vlm_4b"
+stt = "stt"
+tts = "tts"
+
+# Auto-selected on 4-20 GB GPUs (e.g. 8 GB / 12 GB / 16 GB laptops and desktops).
+[profiles.compact_8gb]
+min_vram_mb = 4096
+max_vram_mb = 20479
+
+[profiles.compact_8gb.roles]
+planner = "vlm_4b"
+grounder = "vlm_4b"
+stt = "stt"
+tts = "tts"
+
+[profiles.compact_8gb.models.stt]
+residency = "cpu_only"
+cpu_fallback = true
+
+[profiles.compact_8gb.models.tts]
+residency = "cpu_only"
+cpu_fallback = true
+
+# Auto-selected on 24 GB+ GPUs: splits planning and visual grounding across two models
+# and keeps voice models evictable on GPU with automatic CPU fallback.
+[profiles.dual_24gb]
+min_vram_mb = 20480
+
+[profiles.dual_24gb.roles]
+planner = "planner_14b"
+grounder = "grounder_4b"
+stt = "stt"
+tts = "tts"
+
+[profiles.dual_24gb.models.stt]
+residency = "evictable_gpu"
+cpu_fallback = true
+
+[profiles.dual_24gb.models.tts]
+residency = "evictable_gpu"
+cpu_fallback = true
