@@ -356,23 +356,51 @@ impl Grounder for UnifiedSingleModelAgent {
         }
 
         let client = self.manager.llm(self.grounder_target.clone())?;
-        let prompt = format!(
-            "You are a desktop UI grounder.\n\
-             Locate the target element on a {}x{} screen using normalized 0..=1000 coordinates.\n\
-             Thought: {}\n\
-             Action: {}\n\
-             Target description: {}\n\
-             Respond with JSON {{\"x\": <0..1000>, \"y\": <0..1000>}}.",
-            frame.width, frame.height, plan.thought, plan.action, plan.target_desc
-        );
+        let is_uitars = client
+            .model_id()
+            .as_str()
+            .to_ascii_lowercase()
+            .contains("uitars")
+            || client
+                .model_id()
+                .as_str()
+                .to_ascii_lowercase()
+                .contains("ui-tars");
 
-        let request = maybe_attach_frame_image(
-            LlmRequest::from_prompt(prompt)
-                .with_priority(Priority::Interactive)
-                .with_json_schema(coord_json_schema()),
-            client.capabilities().vision,
-            frame,
-        );
+        let (prompt, use_json_schema) = if is_uitars {
+            (
+                format!(
+                    "You are a GUI agent. You are given a task and a screenshot.\n\
+                     ## Output Format\n\
+                     Thought: ...\n\
+                     Action: click(start_box='(x,y)')\n\
+                     Note: x and y are integers in 0..1000 normalized to the screenshot.\n\
+                     ## User Instruction\n\
+                     Locate and click: {}",
+                    plan.target_desc
+                ),
+                false,
+            )
+        } else {
+            (
+                format!(
+                    "You are a desktop UI grounder.\n\
+                     Locate the target element on a {}x{} screen using normalized 0..=1000 coordinates.\n\
+                     Thought: {}\n\
+                     Action: {}\n\
+                     Target description: {}\n\
+                     Respond with JSON {{\"x\": <0..1000>, \"y\": <0..1000>}}.",
+                    frame.width, frame.height, plan.thought, plan.action, plan.target_desc
+                ),
+                true,
+            )
+        };
+
+        let mut req = LlmRequest::from_prompt(prompt).with_priority(Priority::Interactive);
+        if use_json_schema {
+            req = req.with_json_schema(coord_json_schema());
+        }
+        let request = maybe_attach_frame_image(req, client.capabilities().vision, frame);
 
         let stream = client.generate_stream(request, cancel.clone())?;
         let (text, _finish) = stream.collect_text().map_err(|e| match e {
@@ -380,13 +408,39 @@ impl Grounder for UnifiedSingleModelAgent {
             other => AgentError::Manager(other),
         })?;
 
-        let trimmed = strip_code_fences(&text);
-        let point: GroundedPoint = serde_json::from_str(trimmed).map_err(|e| {
-            AgentError::InvalidAction(format!("grounder produced invalid JSON: {e}"))
-        })?;
-        NormalizedCoord::new(point.x, point.y)
-            .map_err(|e| AgentError::InvalidAction(e.to_string()))
+        parse_grounded_coord(&text)
     }
+}
+
+/// Parses either JSON `{"x": u, "y": v}` or native UI-TARS `start_box='(x,y)'` / `(x, y)` coordinates.
+pub fn parse_grounded_coord(raw: &str) -> AgentResult<NormalizedCoord> {
+    let trimmed = strip_code_fences(raw);
+    if let Ok(point) = serde_json::from_str::<GroundedPoint>(trimmed) {
+        return NormalizedCoord::new(point.x, point.y)
+            .map_err(|e| AgentError::InvalidAction(e.to_string()));
+    }
+    // Parse native UI-TARS `start_box='(x,y)'` or `(x, y)` coordinate pair.
+    let search = trimmed
+        .find("start_box")
+        .map(|idx| &trimmed[idx..])
+        .unwrap_or(trimmed);
+    if let Some(open) = search.find('(') {
+        let rest = &search[open + 1..];
+        if let Some(close) = rest.find(')') {
+            let inner = &rest[..close];
+            let nums: Vec<u16> = inner
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u16>().ok())
+                .collect();
+            if nums.len() >= 2 {
+                return Ok(NormalizedCoord::clamped(nums[0], nums[1]));
+            }
+        }
+    }
+    Err(AgentError::InvalidAction(format!(
+        "grounder produced unparseable coordinates: {trimmed}"
+    )))
 }
 
 /// One JSONL record written to `<record_dir>/trajectory.jsonl` when `--record` is enabled.
