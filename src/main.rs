@@ -412,13 +412,22 @@ fn run_interactive_floating_island(
                             VadEvent::SpeechEnd => {
                                 if let Some(stt) = &stt_client {
                                     utterance_pcm.extend_from_slice(&frame);
-                                    let pcm = std::mem::take(&mut utterance_pcm);
+                                    let mut pcm = std::mem::take(&mut utterance_pcm);
                                     // Ignore sub-0.6s clicks/breaths that trigger Whisper hallucinations.
                                     if pcm.len() < 9_600 {
                                         if !voice_island.is_busy() {
                                             voice_island.set_status("Listening...");
                                         }
                                         return;
+                                    }
+                                    // Peak-normalize quiet microphone captures (e.g. 27% PipeWire gain)
+                                    // so Whisper's mel spectrogram always sees clean speech-level amplitude.
+                                    let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+                                    if peak > 0.005 {
+                                        let gain = (0.85 / peak).min(15.0);
+                                        for s in &mut pcm {
+                                            *s = (*s * gain).clamp(-1.0, 1.0);
+                                        }
                                     }
                                     println!(
                                         "[palito-dive] VAD: speech ended ({:.2}s, {} samples)",
