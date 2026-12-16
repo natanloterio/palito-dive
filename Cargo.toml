@@ -6,7 +6,9 @@ description = "Local desktop automation agent powered by Palito"
 
 [features]
 default = []
-wayland = ["dep:ashpd", "dep:pipewire", "dep:reis"]
+wayland = ["dep:ashpd", "dep:pipewire", "dep:reis", "dep:tokio"]
+mic = ["dep:cpal"]
+live = ["wayland", "mic"]
 
 [dependencies]
 palito = { path = "/home/loterio/.local/share/opencode/worktree/673124/phase1-model-manager-and-palito-dive", default-features = false }
@@ -18,3 +20,5 @@ thiserror = "2"
 ashpd = { version = "0.10", optional = true }
 pipewire = { version = "0.8", optional = true }
 reis = { version = "0.7", optional = true }
+tokio = { version = "1", features = ["rt", "net", "time"], optional = true }
+cpal = { version = "0.15", optional = true }

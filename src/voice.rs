@@ -2,6 +2,8 @@
 //! STT transcription routing into [`DiveSession`], and optional TTS spoken confirmation.
 
 use crate::agent::{AgentError, DiveSession, SessionReport};
+#[cfg(feature = "mic")]
+use crate::os::KillSwitchFlag;
 use crate::os::OsError;
 use palito::audio::{AudioFrame, SttTranscript, TtsRequest, VadConfig, VadDetector, VadEvent};
 use palito::manager::{CancelFlag, ManagerError, SttClient, TtsClient};
@@ -10,7 +12,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
-/// Errors returned by [`VoiceController`] or [`VoiceSpeaker`].
+/// Target sample rate (16 kHz) for local CPU VAD and STT transcription.
+pub const VOICE_SAMPLE_RATE_HZ: u32 = 16_000;
+/// Samples per 20 ms mono frame at [`VOICE_SAMPLE_RATE_HZ`] (320 samples).
+pub const VOICE_FRAME_SAMPLES: usize = 320;
+
+/// Errors returned by [`VoiceController`], [`VoiceSpeaker`], or live microphone capture.
 #[derive(Debug, Error)]
 pub enum VoiceError {
     #[error("agent error: {0}")]
@@ -21,6 +28,8 @@ pub enum VoiceError {
     Os(#[from] OsError),
     #[error("audio error: {0}")]
     Audio(#[from] palito::Error),
+    #[error("microphone capture error: {0}")]
+    Microphone(String),
     #[error("TTS client is not configured")]
     TtsUnavailable,
 }
@@ -222,6 +231,16 @@ impl VoiceController {
         self.mic_muted.load(Ordering::SeqCst)
     }
 
+    /// Returns a shared atomic handle to this controller's microphone mute flag.
+    pub fn mic_muted_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.mic_muted)
+    }
+
+    /// Access the underlying [`DiveSession`].
+    pub fn session(&self) -> &Arc<DiveSession> {
+        &self.session
+    }
+
     /// Explicitly sets the microphone mute state. Muting resets VAD and discards any
     /// partial buffered utterance.
     pub fn set_mic_muted(&mut self, muted: bool) {
@@ -369,4 +388,355 @@ impl VoiceController {
             }
         }
     }
+}
+
+/// Stateful streaming downmixer + linear resampler that converts arbitrary interleaved
+/// multi-channel `f32` PCM audio into fixed-size mono 16 kHz frames for [`VoiceController`].
+#[derive(Debug, Clone)]
+pub struct PcmResampler {
+    input_sample_rate: u32,
+    input_channels: usize,
+    target_sample_rate: u32,
+    frame_samples: usize,
+    ratio: f64,
+    src_pos: f64,
+    mono_buf: Vec<f32>,
+    out_buf: Vec<f32>,
+}
+
+impl PcmResampler {
+    /// Construct a resampler targeting [`VOICE_SAMPLE_RATE_HZ`] (16 kHz) and
+    /// [`VOICE_FRAME_SAMPLES`] (320 samples / 20 ms per frame).
+    pub fn to_voice_16k(input_sample_rate: u32, input_channels: usize) -> Self {
+        Self::new(
+            input_sample_rate,
+            input_channels,
+            VOICE_SAMPLE_RATE_HZ,
+            VOICE_FRAME_SAMPLES,
+        )
+    }
+
+    /// Construct a resampler with explicit input/target sample rates and output frame size.
+    pub fn new(
+        input_sample_rate: u32,
+        input_channels: usize,
+        target_sample_rate: u32,
+        frame_samples: usize,
+    ) -> Self {
+        let in_rate = input_sample_rate.max(1);
+        let out_rate = target_sample_rate.max(1);
+        let channels = input_channels.max(1);
+        let frame_len = frame_samples.max(1);
+        Self {
+            input_sample_rate: in_rate,
+            input_channels: channels,
+            target_sample_rate: out_rate,
+            frame_samples: frame_len,
+            ratio: in_rate as f64 / out_rate as f64,
+            src_pos: 0.0,
+            mono_buf: Vec::new(),
+            out_buf: Vec::with_capacity(frame_len * 2),
+        }
+    }
+
+    /// Push interleaved multi-channel `f32` samples and invoke `on_frame` for every complete
+    /// mono resampled frame produced.
+    pub fn push_interleaved<F>(&mut self, interleaved: &[f32], mut on_frame: F)
+    where
+        F: FnMut(Vec<f32>),
+    {
+        if interleaved.is_empty() {
+            return;
+        }
+
+        let channels = self.input_channels;
+        if channels == 1 {
+            self.mono_buf.extend_from_slice(interleaved);
+        } else {
+            let inv_ch = 1.0 / (channels as f32);
+            for chunk in interleaved.chunks_exact(channels) {
+                let sum: f32 = chunk.iter().copied().sum();
+                self.mono_buf.push(sum * inv_ch);
+            }
+        }
+
+        if self.input_sample_rate == self.target_sample_rate {
+            self.out_buf.append(&mut self.mono_buf);
+        } else {
+            let len = self.mono_buf.len() as f64;
+            while self.src_pos + 1.0 < len {
+                let idx = self.src_pos as usize;
+                let frac = (self.src_pos - idx as f64) as f32;
+                let s0 = self.mono_buf[idx];
+                let s1 = self.mono_buf[idx + 1];
+                self.out_buf.push(s0 + (s1 - s0) * frac);
+                self.src_pos += self.ratio;
+            }
+
+            let consumed = (self.src_pos.floor() as usize).min(self.mono_buf.len());
+            if consumed > 0 {
+                self.mono_buf.drain(..consumed);
+                self.src_pos -= consumed as f64;
+            }
+        }
+
+        while self.out_buf.len() >= self.frame_samples {
+            let frame: Vec<f32> = self.out_buf.drain(..self.frame_samples).collect();
+            on_frame(frame);
+        }
+    }
+
+    /// Clear all buffered samples and reset fractional phase state.
+    pub fn reset(&mut self) {
+        self.src_pos = 0.0;
+        self.mono_buf.clear();
+        self.out_buf.clear();
+    }
+}
+
+/// Active `cpal` microphone capture handle returned by [`start_mic_capture`].
+///
+/// Holds the underlying `cpal::Stream` on the creating thread and joins the voice
+/// processing worker cleanly when [`MicCaptureHandle::wait`] or [`MicCaptureHandle::stop`]
+/// is called (or on drop).
+#[cfg(feature = "mic")]
+pub struct MicCaptureHandle {
+    device_name: String,
+    input_sample_rate: u32,
+    input_channels: u16,
+    stream: cpal::Stream,
+    cancel: CancelFlag,
+    worker: Option<std::thread::JoinHandle<VoiceResult<()>>>,
+}
+
+#[cfg(feature = "mic")]
+impl MicCaptureHandle {
+    /// Human-readable name of the opened input device.
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    /// Native sample rate (Hz) of the opened microphone stream before resampling to 16 kHz.
+    pub fn input_sample_rate(&self) -> u32 {
+        self.input_sample_rate
+    }
+
+    /// Native channel count of the opened microphone stream before mono downmixing.
+    pub fn input_channels(&self) -> u16 {
+        self.input_channels
+    }
+
+    /// Signal cancellation, stop the audio stream, and join the voice worker thread.
+    pub fn stop(mut self) -> VoiceResult<()> {
+        use cpal::traits::StreamTrait;
+
+        self.cancel.cancel();
+        let _ = self.stream.pause();
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| VoiceError::Microphone("voice capture worker thread panicked".into()))?
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Block until `cancel` or the OS adapter's `KillSwitchFlag` terminates live capture.
+    pub fn wait(mut self) -> VoiceResult<()> {
+        use cpal::traits::StreamTrait;
+
+        let result = if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| VoiceError::Microphone("voice capture worker thread panicked".into()))?
+        } else {
+            Ok(())
+        };
+        let _ = self.stream.pause();
+        result
+    }
+}
+
+#[cfg(feature = "mic")]
+impl Drop for MicCaptureHandle {
+    fn drop(&mut self) {
+        use cpal::traits::StreamTrait;
+
+        self.cancel.cancel();
+        let _ = self.stream.pause();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Start live microphone capture via `cpal`, downmix and resample incoming audio to mono
+/// 16 kHz `f32` PCM frames (320 samples / 20 ms), and feed them into [`VoiceController`].
+///
+/// Respects `cancel` ([`CancelFlag`]), `kill_switch` ([`KillSwitchFlag`]), and
+/// [`VoiceController::is_mic_muted`]. Each resulting [`VoiceTurnEvent`] is delivered to
+/// `on_event` on the voice worker thread so the real-time `cpal` audio callback never blocks.
+#[cfg(feature = "mic")]
+pub fn start_mic_capture<F>(
+    controller: Arc<Mutex<VoiceController>>,
+    cancel: CancelFlag,
+    kill_switch: KillSwitchFlag,
+    mut on_event: F,
+) -> VoiceResult<MicCaptureHandle>
+where
+    F: FnMut(VoiceTurnEvent) + Send + 'static,
+{
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    let host = cpal::default_host();
+    let device = host.default_input_device().ok_or_else(|| {
+        VoiceError::Microphone(
+            "no default input microphone device found (check PulseAudio/PipeWire/ALSA input)".into(),
+        )
+    })?;
+    let device_name = device.name().unwrap_or_else(|_| "default".to_string());
+    let supported_config = device.default_input_config().map_err(|e| {
+        VoiceError::Microphone(format!("failed to query default input config for '{device_name}': {e}"))
+    })?;
+
+    let sample_format = supported_config.sample_format();
+    let stream_config: cpal::StreamConfig = supported_config.into();
+    let input_sample_rate = stream_config.sample_rate.0;
+    let input_channels = stream_config.channels;
+
+    let mic_muted = controller
+        .lock()
+        .expect("voice controller lock poisoned")
+        .mic_muted_flag();
+
+    // Bounded channel (~5 seconds of 20 ms frames) keeps the real-time audio callback non-blocking.
+    let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(256);
+
+    let err_device = device_name.clone();
+    let err_fn = move |err: cpal::StreamError| {
+        eprintln!("[palito-dive] microphone stream error on '{err_device}': {err}");
+    };
+
+    let cb_cancel = cancel.clone();
+    let cb_kill = kill_switch.clone();
+    let cb_muted = Arc::clone(&mic_muted);
+    let mut resampler = PcmResampler::to_voice_16k(input_sample_rate, input_channels as usize);
+
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            &stream_config,
+            move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                if cb_cancel.is_cancelled() || cb_kill.is_cancelled() {
+                    return;
+                }
+                if cb_muted.load(Ordering::SeqCst) {
+                    resampler.reset();
+                    return;
+                }
+                resampler.push_interleaved(data, |frame| {
+                    let _ = tx.try_send(frame);
+                });
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I16 => {
+            let mut scratch = Vec::new();
+            device.build_input_stream(
+                &stream_config,
+                move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    if cb_cancel.is_cancelled() || cb_kill.is_cancelled() {
+                        return;
+                    }
+                    if cb_muted.load(Ordering::SeqCst) {
+                        resampler.reset();
+                        return;
+                    }
+                    scratch.clear();
+                    scratch.extend(data.iter().map(|&s| s as f32 / 32_768.0));
+                    resampler.push_interleaved(&scratch, |frame| {
+                        let _ = tx.try_send(frame);
+                    });
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let mut scratch = Vec::new();
+            device.build_input_stream(
+                &stream_config,
+                move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                    if cb_cancel.is_cancelled() || cb_kill.is_cancelled() {
+                        return;
+                    }
+                    if cb_muted.load(Ordering::SeqCst) {
+                        resampler.reset();
+                        return;
+                    }
+                    scratch.clear();
+                    scratch.extend(data.iter().map(|&s| (s as f32 / 32_768.0) - 1.0));
+                    resampler.push_interleaved(&scratch, |frame| {
+                        let _ = tx.try_send(frame);
+                    });
+                },
+                err_fn,
+                None,
+            )
+        }
+        other => {
+            return Err(VoiceError::Microphone(format!(
+                "unsupported microphone sample format {other:?} on '{device_name}'"
+            )));
+        }
+    }
+    .map_err(|e| {
+        VoiceError::Microphone(format!(
+            "failed to build microphone input stream on '{device_name}': {e}"
+        ))
+    })?;
+
+    stream.play().map_err(|e| {
+        VoiceError::Microphone(format!(
+            "failed to start microphone input stream on '{device_name}': {e}"
+        ))
+    })?;
+
+    let worker_cancel = cancel.clone();
+    let worker_kill = kill_switch;
+    let worker = std::thread::Builder::new()
+        .name("palito-dive-voice".into())
+        .spawn(move || -> VoiceResult<()> {
+            while !worker_cancel.is_cancelled() && !worker_kill.is_cancelled() {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(frame) => {
+                        if worker_cancel.is_cancelled() || worker_kill.is_cancelled() {
+                            break;
+                        }
+                        let event = {
+                            let mut ctrl = controller
+                                .lock()
+                                .expect("voice controller lock poisoned");
+                            ctrl.process_pcm_frame(&frame)?
+                        };
+                        on_event(event);
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| VoiceError::Microphone(format!("failed to spawn voice worker thread: {e}")))?;
+
+    Ok(MicCaptureHandle {
+        device_name,
+        input_sample_rate,
+        input_channels,
+        stream,
+        cancel,
+        worker: Some(worker),
+    })
 }

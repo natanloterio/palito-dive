@@ -10,7 +10,9 @@ use palito_dive::agent::{
 use palito_dive::os::{
     CapturedFrame, MockOsAdapter, MouseButton, NormalizedCoord, RegionRect, UiAction,
 };
-use palito_dive::voice::{VoiceConfig, VoiceController, VoiceTurnEvent};
+use palito_dive::voice::{
+    PcmResampler, VOICE_FRAME_SAMPLES, VoiceConfig, VoiceController, VoiceTurnEvent,
+};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -648,4 +650,54 @@ fn test_tts_confirmation_streams_pcm_and_aborts_on_barge_in() {
         "TTS playback must stop early on barge-in (played {})",
         aborted_report.chunks_played
     );
+}
+
+#[test]
+fn test_pcm_resampler_downmixes_stereo_48k_to_mono_16k_frames() {
+    let mut resampler = PcmResampler::to_voice_16k(48_000, 2);
+    // 20 ms at 48 kHz = 960 stereo frames (1920 interleaved samples) -> 1 frame of 320 mono samples @ 16 kHz.
+    let mut interleaved = Vec::with_capacity(960 * 2);
+    for i in 0..960 {
+        let t = i as f32 / 48_000.0;
+        let sample = 0.5 * (2.0 * PI * 440.0 * t).sin();
+        // Left = sample, Right = sample -> mono average == sample.
+        interleaved.push(sample);
+        interleaved.push(sample);
+    }
+
+    let mut frames = Vec::new();
+    resampler.push_interleaved(&interleaved, |frame| frames.push(frame));
+
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].len(), VOICE_FRAME_SAMPLES);
+    // Verify 440 Hz sine wave amplitude is preserved after downmix + 3x decimation.
+    let rms = (frames[0].iter().map(|s| s * s).sum::<f32>() / frames[0].len() as f32).sqrt();
+    assert!(
+        (rms - 0.3535).abs() < 0.02,
+        "expected ~0.3535 RMS for 0.5-amp sine after 48k->16k resample, got {rms}"
+    );
+}
+
+#[test]
+fn test_pcm_resampler_streams_44_1k_across_chunk_boundaries() {
+    let mut resampler = PcmResampler::to_voice_16k(44_100, 2);
+    // 100 ms at 44.1 kHz = 4410 stereo frames, fed in 10 small uneven chunks -> ~5 frames of 20 ms @ 16 kHz.
+    let mut frames = Vec::new();
+    for chunk_idx in 0..10 {
+        let mut interleaved = Vec::with_capacity(441 * 2);
+        for j in 0..441 {
+            let sample_idx = chunk_idx * 441 + j;
+            let val = if sample_idx % 2 == 0 { 0.4 } else { -0.4 };
+            // Asymmetric stereo channels (L=val, R=0.0) -> mono average == val / 2.
+            interleaved.push(val);
+            interleaved.push(0.0);
+        }
+        resampler.push_interleaved(&interleaved, |frame| frames.push(frame));
+    }
+
+    assert_eq!(frames.len(), 5);
+    for frame in &frames {
+        assert_eq!(frame.len(), VOICE_FRAME_SAMPLES);
+        assert!(frame.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    }
 }

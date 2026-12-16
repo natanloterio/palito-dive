@@ -1,7 +1,8 @@
 use clap::Parser;
-use palito::manager::{HardwareProbe, Manifest, ModelManager, RoleId, Target};
+use palito::manager::{HardwareProbe, Manifest, ModelManager, ResolvedManifest, RoleId, Target};
 use palito_dive::agent::{DiveSession, DiveSessionConfig, UnifiedSingleModelAgent};
 use palito_dive::os::wayland::{WaylandAdapter, WaylandSessionConfig};
+use palito_dive::os::{OsAdapter, PlatformAdapterFactory};
 use palito_dive::voice::{VoiceConfig, VoiceController, VoiceTurnEvent};
 use std::fs;
 use std::io::{self, Read};
@@ -43,6 +44,10 @@ struct Cli {
     /// Start with microphone muted when --voice is enabled.
     #[arg(long, default_value_t = false)]
     mic_muted: bool,
+
+    /// Print the startup banner (active OsAdapter, ModelManager roles, Kill Switch info) and exit without connecting to live desktop portals or running an instruction.
+    #[arg(long, default_value_t = false)]
+    live_demo_dry_run: bool,
 }
 
 fn main() -> ExitCode {
@@ -68,11 +73,28 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let device = manifest.runtime.device.unwrap_or(0);
     let hw = HardwareProbe::detect(manifest.runtime.backend.as_deref(), device);
     let resolved = manifest.resolve_profile(&hw, cli.profile.as_deref())?;
-    let manager = ModelManager::from_manifest(resolved)?;
 
+    if cli.live_demo_dry_run {
+        let detected = match PlatformAdapterFactory::detect() {
+            Ok(kind) => format!("{kind:?}"),
+            Err(err) => format!("unavailable ({err})"),
+        };
+        let adapter_desc = format!(
+            "dry-run (detected platform: {detected}, wayland_feature={}, mic_feature={})",
+            cfg!(feature = "wayland"),
+            cfg!(feature = "mic")
+        );
+        print_startup_banner(&adapter_desc, &resolved, cli.voice, cli.mic_muted);
+        println!("palito-dive: --live-demo-dry-run complete (no live portal or inference invoked).");
+        return Ok(());
+    }
+
+    let manager = ModelManager::from_manifest(resolved.clone())?;
     let agent = Arc::new(UnifiedSingleModelAgent::new(Arc::clone(&manager)));
 
-    let os = connect_wayland_adapter(WaylandSessionConfig::default())?;
+    let (os, adapter_desc) = connect_wayland_adapter(WaylandSessionConfig::default())?;
+    print_startup_banner(&adapter_desc, &resolved, cli.voice, cli.mic_muted);
+
     let session = Arc::new(DiveSession::new(
         os,
         agent.clone(),
@@ -86,7 +108,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     if cli.voice {
         let stt = manager.stt(Target::Role(RoleId::from("stt")))?;
         let tts = manager.tts(Target::Role(RoleId::from("tts"))).ok();
-        let mut voice = VoiceController::new(Arc::clone(&session), stt, tts, VoiceConfig::default());
+        let mut voice =
+            VoiceController::new(Arc::clone(&session), stt, tts, VoiceConfig::default());
         if cli.mic_muted {
             voice.set_mic_muted(true);
         }
@@ -107,34 +130,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
 
-        // Stream 20 ms mono f32 LE PCM frames (320 samples @ 16 kHz) from stdin until EOF.
-        let mut stdin = io::stdin().lock();
-        let mut raw_buf = [0u8; 320 * 4];
-        loop {
-            match stdin.read_exact(&mut raw_buf) {
-                Ok(()) => {
-                    let frame: Vec<f32> = raw_buf
-                        .chunks_exact(4)
-                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                        .collect();
-                    if let VoiceTurnEvent::TurnCompleted { transcript, report } =
-                        voice.process_pcm_frame(&frame)?
-                    {
-                        println!(
-                            "palito-dive voice turn '{}': {:?} ({} steps executed)",
-                            transcript.text, report.stop_reason, report.steps_executed
-                        );
-                        if voice.speaker().is_available() {
-                            let summary = format!("Done: {}", transcript.text);
-                            let _ = voice.speak_confirmation(&summary, |_frame| {});
-                        }
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(err) => return Err(err.into()),
-            }
-        }
-        return Ok(());
+        return run_voice_loop(voice, Arc::clone(&session));
     }
 
     let instruction = match cli.instruction {
@@ -144,7 +140,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             io::stdin().read_to_string(&mut buf)?;
             let trimmed = buf.trim().to_string();
             if trimmed.is_empty() {
-                return Err("no instruction provided (pass --instruction <text> or pipe via stdin)".into());
+                return Err(
+                    "no instruction provided (pass --instruction <text> or pipe via stdin)".into(),
+                );
             }
             trimmed
         }
@@ -161,21 +159,189 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn print_startup_banner(
+    adapter_desc: &str,
+    resolved: &ResolvedManifest,
+    voice_enabled: bool,
+    mic_muted: bool,
+) {
+    let profile_name = resolved.profile.as_deref().unwrap_or("default");
+    println!("============================================================");
+    println!(" palito-dive — Local Desktop Automation Agent");
+    println!("============================================================");
+    println!(" OsAdapter   : {adapter_desc}");
+    println!(" Profile     : {profile_name}");
+    println!(" Model Roles :");
+    if resolved.roles.is_empty() {
+        println!("   (none configured)");
+    } else {
+        for (role, model_id) in &resolved.roles {
+            if let Some(spec) = resolved.models.get(model_id) {
+                println!(
+                    "   - {:<10} -> {} (kind={:?}, residency={:?})",
+                    role.as_str(),
+                    model_id.as_str(),
+                    spec.kind,
+                    spec.residency
+                );
+            } else {
+                println!("   - {:<10} -> {}", role.as_str(), model_id.as_str());
+            }
+        }
+    }
+    let voice_mode = if !voice_enabled {
+        "disabled (text instruction mode)"
+    } else if cfg!(feature = "mic") {
+        if mic_muted {
+            "live cpal microphone (starts MUTED)"
+        } else {
+            "live cpal microphone (16 kHz mono VAD + barge-in)"
+        }
+    } else if mic_muted {
+        "stdin 16 kHz f32le PCM (starts MUTED; rebuild with --features mic for live mic)"
+    } else {
+        "stdin 16 kHz f32le PCM (rebuild with --features mic or --features live for live mic)"
+    };
+    println!(" Voice Mode  : {voice_mode}");
+    println!(" Kill Switch : Click the Floating Island 'Kill Switch' button or press Ctrl+C");
+    println!("               to immediately abort active inference and flush pending OS input.");
+    println!("============================================================");
+}
+
+#[cfg(feature = "mic")]
+fn run_voice_loop(
+    voice: VoiceController,
+    session: Arc<DiveSession>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use palito::manager::CancelFlag;
+    use palito_dive::voice::start_mic_capture;
+    use std::sync::Mutex;
+
+    let speaker = voice.speaker();
+    let kill_switch = session.os().kill_switch_flag();
+    let cancel = CancelFlag::new();
+    let controller = Arc::new(Mutex::new(voice));
+
+    let handle = start_mic_capture(
+        Arc::clone(&controller),
+        cancel,
+        kill_switch,
+        move |event| match event {
+            VoiceTurnEvent::SpeechStarted { barged_in: true } => {
+                println!("[palito-dive] voice barge-in detected; preempted active turn/TTS.");
+            }
+            VoiceTurnEvent::TurnCompleted { transcript, report } => {
+                println!(
+                    "palito-dive voice turn '{}': {:?} ({} steps executed)",
+                    transcript.text, report.stop_reason, report.steps_executed
+                );
+                if speaker.is_available() {
+                    let tts_speaker = speaker.clone();
+                    let summary = format!("Done: {}", transcript.text);
+                    std::thread::spawn(move || {
+                        let _ = tts_speaker.speak(&summary, |_frame| {});
+                    });
+                }
+            }
+            _ => {}
+        },
+    )?;
+
+    println!(
+        "[palito-dive] listening on microphone '{}' ({} Hz, {} ch -> 16 kHz mono)...",
+        handle.device_name(),
+        handle.input_sample_rate(),
+        handle.input_channels()
+    );
+    handle.wait()?;
+    Ok(())
+}
+
+#[cfg(not(feature = "mic"))]
+fn run_voice_loop(
+    mut voice: VoiceController,
+    _session: Arc<DiveSession>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!(
+        "[palito-dive] info: compiled without `--features mic`; reading 16 kHz mono f32le PCM from stdin (rebuild with `--features live` for live microphone capture)."
+    );
+    // Stream 20 ms mono f32 LE PCM frames (320 samples @ 16 kHz) from stdin until EOF.
+    let mut stdin = io::stdin().lock();
+    let mut raw_buf = [0u8; 320 * 4];
+    loop {
+        match stdin.read_exact(&mut raw_buf) {
+            Ok(()) => {
+                let frame: Vec<f32> = raw_buf
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+                if let VoiceTurnEvent::TurnCompleted { transcript, report } =
+                    voice.process_pcm_frame(&frame)?
+                {
+                    println!(
+                        "palito-dive voice turn '{}': {:?} ({} steps executed)",
+                        transcript.text, report.stop_reason, report.steps_executed
+                    );
+                    if voice.speaker().is_available() {
+                        let summary = format!("Done: {}", transcript.text);
+                        let _ = voice.speak_confirmation(&summary, |_frame| {});
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "wayland", target_os = "linux"))]
 fn connect_wayland_adapter(
     config: WaylandSessionConfig,
-) -> Result<Arc<dyn palito_dive::os::OsAdapter>, Box<dyn std::error::Error>> {
+) -> Result<(Arc<dyn OsAdapter>, String), Box<dyn std::error::Error>> {
+    use palito_dive::os::{OsError, PlatformKind};
+
+    match PlatformAdapterFactory::detect() {
+        Ok(PlatformKind::Wayland) => {}
+        Ok(other) => {
+            return Err(format!(
+                "Wayland session not detected (active platform: {other:?}); run inside a Wayland compositor or pass --live-demo-dry-run"
+            )
+            .into());
+        }
+        Err(err) => {
+            return Err(format!(
+                "Wayland session not detected ({err}); ensure WAYLAND_DISPLAY is set or pass --live-demo-dry-run"
+            )
+            .into());
+        }
+    }
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let adapter = rt.block_on(WaylandAdapter::connect(config))?;
-    Ok(Arc::new(adapter))
+    let adapter = rt.block_on(WaylandAdapter::connect(config)).map_err(|err| match err {
+        OsError::PermissionDenied(msg) => format!(
+            "xdg-desktop-portal ScreenCast/RemoteDesktop permission denied ({msg}); approve the portal dialog to grant desktop capture and libei input access"
+        ),
+        other => format!("failed to connect WaylandAdapter via xdg-desktop-portal: {other}"),
+    })?;
+    let region = adapter.active_region();
+    let desc = format!(
+        "WaylandAdapter (xdg-desktop-portal + PipeWire + libei, region={}x{} @ scale {:.2})",
+        region.width as u32, region.height as u32, region.scale
+    );
+    Ok((Arc::new(adapter), desc))
 }
 
 #[cfg(not(all(feature = "wayland", target_os = "linux")))]
 fn connect_wayland_adapter(
     config: WaylandSessionConfig,
-) -> Result<Arc<dyn palito_dive::os::OsAdapter>, Box<dyn std::error::Error>> {
-    let adapter = WaylandAdapter::connect(config)?;
-    Ok(Arc::new(adapter))
+) -> Result<(Arc<dyn OsAdapter>, String), Box<dyn std::error::Error>> {
+    let adapter = WaylandAdapter::connect(config).map_err(|err| {
+        format!(
+            "{err} — rebuild with `cargo run --release --features live -- --voice --manifest palito.toml` on Linux Wayland, or pass `--live-demo-dry-run` to inspect configuration headlessly"
+        )
+    })?;
+    Ok((Arc::new(adapter), "WaylandAdapter".to_string()))
 }
