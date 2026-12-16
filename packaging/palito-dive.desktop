@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Palito Dive
+GenericName=Local Desktop Automation Agent
+Comment=100% local real-time desktop automation agent powered by Palito
+Exec=/usr/bin/palito-dive --voice --manifest /etc/palito-dive/palito.example.toml
+Terminal=true
+Categories=Utility;Accessibility;
+Keywords=ai;agent;automation;voice;desktop;palito;
+StartupNotify=false
