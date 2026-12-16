@@ -1,6 +1,6 @@
 use crate::os::{
     CapturedFrame, KillSwitchFlag, MouseButton, NORMALIZED_MAX, NormalizedCoord, OsAdapter,
-    OsError, UiAction,
+    OsError, RegionRect, UiAction,
 };
 use palito::grammar::JsonSchema;
 use palito::manager::{
@@ -435,6 +435,162 @@ pub struct SessionReport {
     pub trajectory_path: Option<PathBuf>,
 }
 
+/// Default pixel size (`512x512`) for the fine-pass sub-window in two-pass crop-to-click.
+pub const DEFAULT_CROP_SIZE: u32 = 512;
+
+/// Pixel-space crop rectangle within a captured frame (`frame_w x frame_h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Compute a pixel-space crop window of up to `crop_size x crop_size` centered on
+/// `coarse` (`[0, 1000]`) and clamped to `[0, frame_w] x [0, frame_h]`.
+pub fn compute_crop_window(
+    coarse: NormalizedCoord,
+    frame_w: u32,
+    frame_h: u32,
+    crop_size: u32,
+) -> CropRect {
+    let width = crop_size.min(frame_w);
+    let height = crop_size.min(frame_h);
+    if width == 0 || height == 0 {
+        return CropRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+    }
+
+    let u = (coarse.u.min(NORMALIZED_MAX) as f64) / (NORMALIZED_MAX as f64);
+    let v = (coarse.v.min(NORMALIZED_MAX) as f64) / (NORMALIZED_MAX as f64);
+    let center_x = (u * frame_w as f64).round() as i64;
+    let center_y = (v * frame_h as f64).round() as i64;
+
+    let max_x = (frame_w - width) as i64;
+    let max_y = (frame_h - height) as i64;
+    let x = (center_x - (width / 2) as i64).clamp(0, max_x) as u32;
+    let y = (center_y - (height / 2) as i64).clamp(0, max_y) as u32;
+
+    CropRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Reproject a fine-pass `[0, 1000]` coordinate located inside `crop` back into
+/// global `[0, 1000]` normalized frame coordinates without off-by-one drift.
+pub fn reproject_crop_coord(
+    fine: NormalizedCoord,
+    crop: CropRect,
+    frame_w: u32,
+    frame_h: u32,
+) -> NormalizedCoord {
+    if frame_w == 0 || frame_h == 0 {
+        return NormalizedCoord::clamped(fine.u, fine.v);
+    }
+
+    let fine_u = (fine.u.min(NORMALIZED_MAX) as f64) / (NORMALIZED_MAX as f64);
+    let fine_v = (fine.v.min(NORMALIZED_MAX) as f64) / (NORMALIZED_MAX as f64);
+
+    let global_x = crop.x as f64 + fine_u * crop.width as f64;
+    let global_y = crop.y as f64 + fine_v * crop.height as f64;
+
+    let max_norm = NORMALIZED_MAX as f64;
+    let u = ((global_x / frame_w as f64) * max_norm)
+        .round()
+        .clamp(0.0, max_norm) as u16;
+    let v = ((global_y / frame_h as f64) * max_norm)
+        .round()
+        .clamp(0.0, max_norm) as u16;
+
+    NormalizedCoord::clamped(u, v)
+}
+
+/// Extract a sub-window from `frame` matching `crop`, preserving pixel layout when a full
+/// RGBA8 buffer is present and updating the logical `RegionRect` proportionally.
+pub fn crop_captured_frame(frame: &CapturedFrame, crop: CropRect) -> CapturedFrame {
+    let expected_len = (frame.width as usize)
+        .saturating_mul(frame.height as usize)
+        .saturating_mul(4);
+
+    let rgba = if expected_len > 0
+        && frame.rgba.len() >= expected_len
+        && crop.width > 0
+        && crop.height > 0
+        && crop.x.saturating_add(crop.width) <= frame.width
+        && crop.y.saturating_add(crop.height) <= frame.height
+    {
+        let src_stride = (frame.width as usize) * 4;
+        let row_bytes = (crop.width as usize) * 4;
+        let x_byte_offset = (crop.x as usize) * 4;
+        let mut out = Vec::with_capacity((crop.height as usize) * row_bytes);
+        for row in 0..crop.height as usize {
+            let src_start = (crop.y as usize + row) * src_stride + x_byte_offset;
+            out.extend_from_slice(&frame.rgba[src_start..src_start + row_bytes]);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
+    let region = if frame.width > 0 && frame.height > 0 {
+        RegionRect {
+            x: frame.region.x + (crop.x as f64 / frame.width as f64) * frame.region.width,
+            y: frame.region.y + (crop.y as f64 / frame.height as f64) * frame.region.height,
+            width: (crop.width as f64 / frame.width as f64) * frame.region.width,
+            height: (crop.height as f64 / frame.height as f64) * frame.region.height,
+            scale: frame.region.scale,
+        }
+    } else {
+        frame.region
+    };
+
+    CapturedFrame {
+        width: crop.width,
+        height: crop.height,
+        rgba,
+        region,
+        sequence: frame.sequence,
+    }
+}
+
+/// Convert a full RGBA8 [`CapturedFrame`] into a tightly-packed RGB8 buffer (`Arc<[u8]>`)
+/// suitable for zero-copy `ImageInput::RawRgb` vision encoding.
+///
+/// Returns `None` if the frame dimensions are zero or `frame.rgba` does not contain a full
+/// `width * height * 4` RGBA8 payload.
+pub fn frame_rgba_to_rgb(frame: &CapturedFrame) -> Option<Arc<[u8]>> {
+    let pixel_count = (frame.width as usize).checked_mul(frame.height as usize)?;
+    if pixel_count == 0 {
+        return None;
+    }
+    let expected_rgba = pixel_count.checked_mul(4)?;
+    if frame.rgba.len() < expected_rgba {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(pixel_count.checked_mul(3)?);
+    for px in frame.rgba[..expected_rgba].chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    Some(Arc::from(rgb))
+}
+
+fn is_click_action(action: &str) -> bool {
+    matches!(
+        action.trim().to_ascii_lowercase().as_str(),
+        "click" | "double_click" | "right_click" | "middle_click"
+    )
+}
+
 /// Main desktop agent loop connecting `OsAdapter`, `Planner`, `Grounder`,
 /// Kill Switch cancellation, and optional local trajectory recording.
 pub struct DiveSession {
@@ -442,6 +598,7 @@ pub struct DiveSession {
     planner: Arc<dyn Planner>,
     grounder: Arc<dyn Grounder>,
     config: DiveSessionConfig,
+    two_pass_crop_size: Option<u32>,
 }
 
 impl DiveSession {
@@ -456,7 +613,21 @@ impl DiveSession {
             planner,
             grounder,
             config,
+            two_pass_crop_size: None,
         }
+    }
+
+    /// Enable two-pass coarse-to-fine crop-to-click grounding with a `crop_size x crop_size`
+    /// sub-window. Passing `0` disables two-pass cropping.
+    pub fn with_two_pass_crop(mut self, crop_size: u32) -> Self {
+        self.two_pass_crop_size = (crop_size > 0).then_some(crop_size);
+        self
+    }
+
+    /// Configure an optional two-pass coarse-to-fine crop window size.
+    pub fn with_crop_size(mut self, crop_size: Option<u32>) -> Self {
+        self.two_pass_crop_size = crop_size.filter(|&s| s > 0);
+        self
     }
 
     /// Execute a natural-language desktop instruction until completion, max steps,
@@ -527,7 +698,7 @@ impl DiveSession {
                 });
             }
 
-            let coord = match self.grounder.ground(&plan, &frame, &cancel) {
+            let coarse = match self.grounder.ground(&plan, &frame, &cancel) {
                 Ok(coord) => coord,
                 Err(AgentError::Cancelled)
                 | Err(AgentError::Manager(ManagerError::Cancelled)) => {
@@ -551,6 +722,43 @@ impl DiveSession {
                     trajectory_path,
                 });
             }
+
+            let coord = if let Some(crop_size) = self.two_pass_crop_size
+                && is_click_action(&plan.action)
+                && frame.width > 0
+                && frame.height > 0
+            {
+                let crop = compute_crop_window(coarse, frame.width, frame.height, crop_size);
+                let cropped_frame = crop_captured_frame(&frame, crop);
+                let fine = match self.grounder.ground(&plan, &cropped_frame, &cancel) {
+                    Ok(fine) => fine,
+                    Err(AgentError::Cancelled)
+                    | Err(AgentError::Manager(ManagerError::Cancelled)) => {
+                        cancel.cancel();
+                        let _ = self.os.flush_pending_input();
+                        return Ok(SessionReport {
+                            stop_reason: SessionStopReason::Cancelled,
+                            steps_executed: history.len(),
+                            history,
+                            trajectory_path,
+                        });
+                    }
+                    Err(err) => return Err(err),
+                };
+
+                if self.check_cancelled(&kill_switch, &cancel) {
+                    return Ok(SessionReport {
+                        stop_reason: SessionStopReason::Cancelled,
+                        steps_executed: history.len(),
+                        history,
+                        trajectory_path,
+                    });
+                }
+
+                reproject_crop_coord(fine, crop, frame.width, frame.height)
+            } else {
+                coarse
+            };
 
             let schema = ActionSchema {
                 thought: plan.thought,

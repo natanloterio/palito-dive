@@ -4,8 +4,9 @@ use palito::manager::{
     ManagedEngine, Manifest, ModelCapabilities, ModelId, ModelKind, ModelManager, VramArbiter,
 };
 use palito_dive::agent::{
-    ActionSchema, AgentError, AgentResult, DiveSession, DiveSessionConfig, Grounder, PlanStep,
-    Planner, SessionStopReason, TrajectoryEntry, UnifiedSingleModelAgent,
+    ActionSchema, AgentError, AgentResult, CropRect, DiveSession, DiveSessionConfig, Grounder,
+    PlanStep, Planner, SessionStopReason, TrajectoryEntry, UnifiedSingleModelAgent,
+    compute_crop_window, frame_rgba_to_rgb, reproject_crop_coord,
 };
 use palito_dive::os::{
     CapturedFrame, KillSwitchFlag, MockOsAdapter, MouseButton, NormalizedCoord, OsAdapter,
@@ -419,5 +420,299 @@ grounder = "vlm"
         manager.physical_load_count(&ModelId::from("vlm")),
         1,
         "planner and grounder roles must share a single deduplicated physical model load"
+    );
+}
+
+#[test]
+fn test_compute_crop_window_center_and_clamped_edges() {
+    // Center of 1920x1080 with 512x512 crop -> centered around (960, 540).
+    let center = compute_crop_window(NormalizedCoord::new(500, 500).unwrap(), 1920, 1080, 512);
+    assert_eq!(
+        center,
+        CropRect {
+            x: 704,
+            y: 284,
+            width: 512,
+            height: 512,
+        }
+    );
+
+    // Top-left (0, 0) must clamp to origin without underflow.
+    let top_left = compute_crop_window(NormalizedCoord::new(0, 0).unwrap(), 1920, 1080, 512);
+    assert_eq!(
+        top_left,
+        CropRect {
+            x: 0,
+            y: 0,
+            width: 512,
+            height: 512,
+        }
+    );
+
+    // Near top-left (20, 20) also clamps to origin.
+    let near_top_left = compute_crop_window(NormalizedCoord::new(20, 20).unwrap(), 1920, 1080, 512);
+    assert_eq!(
+        near_top_left,
+        CropRect {
+            x: 0,
+            y: 0,
+            width: 512,
+            height: 512,
+        }
+    );
+
+    // Bottom-right (1000, 1000) must clamp to frame bounds (x + width == 1920, y + height == 1080).
+    let bottom_right =
+        compute_crop_window(NormalizedCoord::new(1000, 1000).unwrap(), 1920, 1080, 512);
+    assert_eq!(
+        bottom_right,
+        CropRect {
+            x: 1408,
+            y: 568,
+            width: 512,
+            height: 512,
+        }
+    );
+    assert_eq!(bottom_right.x + bottom_right.width, 1920);
+    assert_eq!(bottom_right.y + bottom_right.height, 1080);
+
+    // Crop larger than frame clamps to full frame dimensions.
+    let oversized = compute_crop_window(NormalizedCoord::new(500, 500).unwrap(), 1280, 720, 2048);
+    assert_eq!(
+        oversized,
+        CropRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        }
+    );
+}
+
+#[test]
+fn test_reproject_crop_coord_round_trip_no_drift() {
+    let frame_w = 1920;
+    let frame_h = 1080;
+    let crop_size = 512;
+
+    // Exact center round-trip.
+    let center_crop =
+        compute_crop_window(NormalizedCoord::new(500, 500).unwrap(), frame_w, frame_h, crop_size);
+    assert_eq!(
+        reproject_crop_coord(
+            NormalizedCoord::new(500, 500).unwrap(),
+            center_crop,
+            frame_w,
+            frame_h
+        ),
+        NormalizedCoord::new(500, 500).unwrap()
+    );
+
+    // Edge-clamped top-left (0, 0) round-trip.
+    let tl_crop =
+        compute_crop_window(NormalizedCoord::new(0, 0).unwrap(), frame_w, frame_h, crop_size);
+    assert_eq!(
+        reproject_crop_coord(
+            NormalizedCoord::new(0, 0).unwrap(),
+            tl_crop,
+            frame_w,
+            frame_h
+        ),
+        NormalizedCoord::new(0, 0).unwrap()
+    );
+
+    // Edge-clamped bottom-right (1000, 1000) round-trip.
+    let br_crop = compute_crop_window(
+        NormalizedCoord::new(1000, 1000).unwrap(),
+        frame_w,
+        frame_h,
+        crop_size,
+    );
+    assert_eq!(
+        reproject_crop_coord(
+            NormalizedCoord::new(1000, 1000).unwrap(),
+            br_crop,
+            frame_w,
+            frame_h
+        ),
+        NormalizedCoord::new(1000, 1000).unwrap()
+    );
+
+    // Dense grid round-trip across interior and clamped edges on 1920x1080 and 2560x1440.
+    for &(w, h) in &[(1920u32, 1080u32), (2560u32, 1440u32)] {
+        for &u in &[0u16, 1, 17, 125, 333, 500, 667, 875, 983, 999, 1000] {
+            for &v in &[0u16, 1, 29, 250, 499, 500, 501, 750, 971, 999, 1000] {
+                let target = NormalizedCoord::new(u, v).unwrap();
+                let crop = compute_crop_window(target, w, h, crop_size);
+
+                // Project target's global pixel into fine [0, 1000] inside `crop`.
+                let px = (u as f64 / 1000.0) * w as f64;
+                let py = (v as f64 / 1000.0) * h as f64;
+                let fine_u = (((px - crop.x as f64) / crop.width as f64) * 1000.0)
+                    .round()
+                    .clamp(0.0, 1000.0) as u16;
+                let fine_v = (((py - crop.y as f64) / crop.height as f64) * 1000.0)
+                    .round()
+                    .clamp(0.0, 1000.0) as u16;
+                let fine = NormalizedCoord::new(fine_u, fine_v).unwrap();
+
+                let reprojected = reproject_crop_coord(fine, crop, w, h);
+                assert_eq!(
+                    reprojected, target,
+                    "round-trip drift at ({u}, {v}) on {w}x{h} with crop {crop:?} and fine {fine:?}"
+                );
+            }
+        }
+    }
+}
+
+struct CapturingGrounder {
+    coords: Vec<NormalizedCoord>,
+    index: AtomicUsize,
+    seen_frames: std::sync::Mutex<Vec<(u32, u32, Vec<u8>)>>,
+}
+
+impl CapturingGrounder {
+    fn new(coords: Vec<NormalizedCoord>) -> Self {
+        Self {
+            coords,
+            index: AtomicUsize::new(0),
+            seen_frames: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen_frames(&self) -> Vec<(u32, u32, Vec<u8>)> {
+        self.seen_frames.lock().unwrap().clone()
+    }
+}
+
+impl Grounder for CapturingGrounder {
+    fn ground(
+        &self,
+        _plan: &PlanStep,
+        frame: &CapturedFrame,
+        _cancel: &CancelFlag,
+    ) -> AgentResult<NormalizedCoord> {
+        let idx = self.index.fetch_add(1, Ordering::SeqCst);
+        self.seen_frames
+            .lock()
+            .unwrap()
+            .push((frame.width, frame.height, frame.rgba.clone()));
+        Ok(self.coords[idx])
+    }
+}
+
+#[test]
+fn test_two_pass_coarse_to_fine_click_in_dive_session() {
+    // Build a real 1920x1080 RGBA frame and paint a marker pixel at (832, 668)
+    // which corresponds to fine (250, 750) inside the 512x512 crop at (704, 284).
+    let frame_w = 1920u32;
+    let frame_h = 1080u32;
+    let mut rgba = vec![0u8; (frame_w * frame_h * 4) as usize];
+    let marker_x = 832usize;
+    let marker_y = 668usize;
+    let marker_offset = (marker_y * frame_w as usize + marker_x) * 4;
+    rgba[marker_offset] = 0xDE;
+    rgba[marker_offset + 1] = 0xAD;
+    rgba[marker_offset + 2] = 0xBE;
+    rgba[marker_offset + 3] = 0xFF;
+
+    let frame = CapturedFrame {
+        width: frame_w,
+        height: frame_h,
+        rgba,
+        region: RegionRect {
+            x: 0.0,
+            y: 0.0,
+            width: frame_w as f64,
+            height: frame_h as f64,
+            scale: 1.0,
+        },
+        sequence: 7,
+    };
+
+    let os = Arc::new(MockOsAdapter::with_frame(frame));
+    let planner = Arc::new(ScriptedPlanner::new(vec![
+        PlanStep {
+            thought: "Click small close icon".into(),
+            target_desc: "Close tab button".into(),
+            action: "click".into(),
+            text: None,
+        },
+        PlanStep {
+            thought: "Done".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+
+    // Pass 1 (coarse): (500, 500) -> crop (704, 284, 512, 512)
+    // Pass 2 (fine): (250, 750) inside crop -> global pixel (832, 668) -> global normalized (433, 619)
+    let grounder = Arc::new(CapturingGrounder::new(vec![
+        NormalizedCoord::new(500, 500).unwrap(),
+        NormalizedCoord::new(250, 750).unwrap(),
+    ]));
+
+    let session = DiveSession::new(
+        os.clone(),
+        planner,
+        grounder.clone(),
+        DiveSessionConfig::default(),
+    )
+    .with_two_pass_crop(512);
+
+    let report = session
+        .run_instruction("Close the active tab")
+        .expect("two-pass dive session must succeed");
+
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert_eq!(report.steps_executed, 1);
+
+    // Verify grounder received full frame first, then 512x512 cropped frame containing our marker pixel.
+    let seen = grounder.seen_frames();
+    assert_eq!(seen.len(), 2, "expected coarse pass + fine pass");
+    assert_eq!((seen[0].0, seen[0].1), (1920, 1080));
+    assert_eq!((seen[1].0, seen[1].1), (512, 512));
+    assert_eq!(seen[1].2.len(), 512 * 512 * 4);
+
+    // Marker pixel at global (832, 668) must appear at local (128, 384) inside the crop.
+    let local_offset = (384 * 512 + 128) * 4;
+    assert_eq!(
+        &seen[1].2[local_offset..local_offset + 4],
+        &[0xDE, 0xAD, 0xBE, 0xFF]
+    );
+
+    // Verify global reprojected click was injected into OsAdapter.
+    assert_eq!(
+        os.recorded_actions(),
+        vec![UiAction::Click {
+            coord: NormalizedCoord::new(433, 619).unwrap(),
+            button: MouseButton::Left,
+        }]
+    );
+}
+
+#[test]
+fn test_frame_rgba_to_rgb_strips_alpha() {
+    let frame = CapturedFrame {
+        width: 2,
+        height: 2,
+        rgba: vec![
+            10, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90, 0, 100, 110, 120, 255,
+        ],
+        region: RegionRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2.0,
+            height: 2.0,
+            scale: 1.0,
+        },
+        sequence: 1,
+    };
+    let rgb = frame_rgba_to_rgb(&frame).expect("valid RGBA frame must convert to RGB");
+    assert_eq!(
+        &*rgb,
+        &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
     );
 }
