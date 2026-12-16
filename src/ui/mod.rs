@@ -6,7 +6,7 @@
 
 use crate::os::KillSwitchFlag;
 use palito::manager::CancelFlag;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +40,7 @@ pub struct IslandSharedState {
     cancel: Arc<Mutex<CancelFlag>>,
     kill_switch: Option<KillSwitchFlag>,
     mic_muted: Arc<AtomicBool>,
+    mic_level: Arc<AtomicU32>,
     should_close: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
     command_tx: Arc<Mutex<Option<Sender<String>>>>,
@@ -53,6 +54,7 @@ impl IslandSharedState {
             cancel: Arc::new(Mutex::new(cancel)),
             kill_switch: None,
             mic_muted: Arc::new(AtomicBool::new(false)),
+            mic_level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             should_close: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
             command_tx: Arc::new(Mutex::new(None)),
@@ -175,9 +177,17 @@ impl IslandSharedState {
         self.mic_muted.load(Ordering::SeqCst)
     }
 
+    /// Returns a shared atomic handle to the microphone mute flag.
+    pub fn mic_muted_atomic(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.mic_muted)
+    }
+
     /// Explicitly set the microphone mute state.
     pub fn set_mic_muted(&self, muted: bool) {
         self.mic_muted.store(muted, Ordering::SeqCst);
+        if muted {
+            self.set_mic_level(0.0);
+        }
         if let Ok(mut guard) = self.snapshot.lock() {
             if muted {
                 guard.mic_active = false;
@@ -189,10 +199,38 @@ impl IslandSharedState {
     pub fn toggle_mic_muted(&self) -> bool {
         let prev = self.mic_muted.fetch_xor(true, Ordering::SeqCst);
         let now_muted = !prev;
+        if now_muted {
+            self.set_mic_level(0.0);
+        }
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.mic_active = !now_muted;
         }
         now_muted
+    }
+
+    /// Update the live microphone VU/RMS level, clamped to `[0.0, 1.0]`.
+    pub fn set_mic_level(&self, level: f32) {
+        let clamped = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.mic_level.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Read the current live microphone VU/RMS level in `[0.0, 1.0]`.
+    pub fn mic_level(&self) -> f32 {
+        let raw = f32::from_bits(self.mic_level.load(Ordering::Relaxed));
+        if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns a shared atomic handle storing the live microphone VU/RMS level (`f32::to_bits`).
+    pub fn mic_level_atomic(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.mic_level)
     }
 
     /// Trigger the emergency Kill Switch: cancels [`CancelFlag`] (and any attached
@@ -202,6 +240,7 @@ impl IslandSharedState {
         if let Some(ks) = &self.kill_switch {
             ks.cancel();
         }
+        self.set_mic_level(0.0);
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.status = "STOPPED (Kill Switch)".to_string();
             guard.recording_screen = false;
@@ -241,8 +280,8 @@ pub fn run_floating_island_window(state: IslandSharedState) -> Result<(), String
             .with_decorations(false)
             .with_transparent(true)
             .with_window_level(egui::WindowLevel::AlwaysOnTop)
-            .with_inner_size([560.0, 64.0])
-            .with_min_inner_size([500.0, 56.0])
+            .with_inner_size([600.0, 64.0])
+            .with_min_inner_size([540.0, 56.0])
             .with_resizable(false),
         ..Default::default()
     };
@@ -282,15 +321,20 @@ impl eframe::App for FloatingIslandApp {
             return;
         }
 
-        // Poll shared state regularly so background worker updates and close requests
-        // reflect promptly without requiring pointer activity.
-        ctx.request_repaint_after(Duration::from_millis(100));
-
         let snap = self.state.snapshot();
         let muted = self.state.is_mic_muted();
         let cancelled = self.state.is_cancelled();
         let busy = self.state.is_busy();
         let interactive = self.state.has_command_sender();
+
+        // Poll shared state regularly (~30 fps when mic is active so the VU meter
+        // animates smoothly; 10 fps otherwise to avoid unnecessary idle wakeups).
+        let repaint_interval = if snap.mic_active {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(100)
+        };
+        ctx.request_repaint_after(repaint_interval);
 
         let pill_frame = egui::Frame::none()
             .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 242))
@@ -319,7 +363,7 @@ impl eframe::App for FloatingIslandApp {
                 }
 
                 pill_frame.show(ui, |ui| {
-                    ui.set_min_size(Vec2::new(536.0, 44.0));
+                    ui.set_min_size(Vec2::new(576.0, 44.0));
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -449,6 +493,46 @@ impl eframe::App for FloatingIslandApp {
 
                             if ui.add(mic_btn).clicked() {
                                 self.state.toggle_mic_muted();
+                            }
+
+                            // Compact live VU/RMS audio level bar next to the Mic Mute button
+                            if snap.mic_active || muted {
+                                let level = if muted { 0.0 } else { self.state.mic_level() };
+                                let bar_size = Vec2::new(38.0, 10.0);
+                                let (bar_rect, _) = ui.allocate_exact_size(bar_size, Sense::hover());
+                                let bar_rounding = Rounding::same(5.0);
+                                let track_color = if muted {
+                                    Color32::from_rgba_unmultiplied(148, 163, 184, 32)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                                };
+                                ui.painter()
+                                    .rect_filled(bar_rect, bar_rounding, track_color);
+
+                                if muted {
+                                    ui.painter().rect_stroke(
+                                        bar_rect,
+                                        bar_rounding,
+                                        Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(148, 163, 184, 72),
+                                        ),
+                                    );
+                                } else if level > 0.01 {
+                                    let fill_w =
+                                        (bar_rect.width() * level).clamp(4.0, bar_rect.width());
+                                    let fill_rect = egui::Rect::from_min_size(
+                                        bar_rect.min,
+                                        Vec2::new(fill_w, bar_rect.height()),
+                                    );
+                                    let fill_color = if level > 0.65 {
+                                        Color32::from_rgb(245, 158, 11)
+                                    } else {
+                                        Color32::from_rgb(34, 197, 94)
+                                    };
+                                    ui.painter()
+                                        .rect_filled(fill_rect, bar_rounding, fill_color);
+                                }
                             }
 
                             // Live status text in remaining center space

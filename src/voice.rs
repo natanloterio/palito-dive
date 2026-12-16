@@ -8,6 +8,8 @@ use crate::os::OsError;
 use palito::audio::{AudioFrame, SttTranscript, TtsRequest, VadConfig, VadDetector, VadEvent};
 use palito::manager::{CancelFlag, ManagerError, SttClient, TtsClient};
 use std::collections::VecDeque;
+#[cfg(feature = "mic")]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -631,25 +633,46 @@ impl Drop for MicCaptureHandle {
     }
 }
 
-/// Start live microphone capture via `cpal`, downmix and resample incoming audio to mono
-/// 16 kHz `f32` PCM frames (320 samples / 20 ms), and feed them into [`VoiceController`].
+/// Compute the normalized RMS audio level in `[0.0, 1.0]` for a mono PCM chunk.
 ///
-/// Respects `cancel` ([`CancelFlag`]), `kill_switch` ([`KillSwitchFlag`]), and
-/// [`VoiceController::is_mic_muted`]. Each resulting [`VoiceTurnEvent`] is delivered to
-/// `on_event` on the voice worker thread so the real-time `cpal` audio callback never blocks.
+/// Computes `(sum(x^2) / n).sqrt()`, applies gentle speech-friendly gain (`* 4.0`),
+/// and clamps to `[0.0, 1.0]` for driving a live VU meter.
+pub fn compute_rms_level(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = samples
+        .iter()
+        .map(|&s| {
+            let x = sanitize_pcm_sample(s);
+            x * x
+        })
+        .sum();
+    let rms = (sum_sq / samples.len() as f32).sqrt();
+    (rms * 4.0).clamp(0.0, 1.0)
+}
+
+/// Start live microphone capture via `cpal`, downmix and resample incoming audio to mono
+/// 16 kHz `f32` PCM frames (320 samples / 20 ms), and deliver each frame to `on_frame` on a
+/// background worker thread.
+///
+/// Each 16 kHz PCM chunk computes its RMS level (`(sum(x^2)/n).sqrt()`, scaled/clamped to
+/// `[0.0, 1.0]`) and writes `f32::to_bits` to `mic_level` when provided. When `mic_muted`
+/// is `Some` and set to `true`, `mic_level` is updated to `0.0` and samples are not fed to
+/// `on_frame`.
 #[cfg(feature = "mic")]
-pub fn start_mic_capture<F>(
-    controller: Arc<Mutex<VoiceController>>,
+pub fn start_mic_capture_frames<F>(
     cancel: CancelFlag,
     kill_switch: KillSwitchFlag,
-    mut on_event: F,
+    mic_muted: Option<Arc<AtomicBool>>,
+    mic_level: Option<Arc<AtomicU32>>,
+    mut on_frame: F,
 ) -> VoiceResult<MicCaptureHandle>
 where
-    F: FnMut(VoiceTurnEvent) + Send + 'static,
+    F: FnMut(Vec<f32>) + Send + 'static,
 {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use std::sync::mpsc::{self, RecvTimeoutError};
-    use std::time::Duration;
 
     let host = cpal::default_host();
     let device = host.default_input_device().ok_or_else(|| {
@@ -659,18 +682,15 @@ where
     })?;
     let device_name = device.name().unwrap_or_else(|_| "default".to_string());
     let supported_config = device.default_input_config().map_err(|e| {
-        VoiceError::Microphone(format!("failed to query default input config for '{device_name}': {e}"))
+        VoiceError::Microphone(format!(
+            "failed to query default input config for '{device_name}': {e}"
+        ))
     })?;
 
     let sample_format = supported_config.sample_format();
     let stream_config: cpal::StreamConfig = supported_config.into();
     let input_sample_rate = stream_config.sample_rate.0;
     let input_channels = stream_config.channels;
-
-    let mic_muted = controller
-        .lock()
-        .expect("voice controller lock poisoned")
-        .mic_muted_flag();
 
     // Bounded channel (~5 seconds of 20 ms frames) keeps the real-time audio callback non-blocking.
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(256);
@@ -682,7 +702,8 @@ where
 
     let cb_cancel = cancel.clone();
     let cb_kill = kill_switch.clone();
-    let cb_muted = Arc::clone(&mic_muted);
+    let cb_muted = mic_muted.clone();
+    let cb_level = mic_level.clone();
     let mut resampler = PcmResampler::to_voice_16k(input_sample_rate, input_channels as usize);
 
     let stream = match sample_format {
@@ -690,13 +711,22 @@ where
             &stream_config,
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
                 if cb_cancel.is_cancelled() || cb_kill.is_cancelled() {
+                    if let Some(lvl) = &cb_level {
+                        lvl.store(0.0f32.to_bits(), Ordering::Relaxed);
+                    }
                     return;
                 }
-                if cb_muted.load(Ordering::SeqCst) {
+                if cb_muted.as_ref().is_some_and(|m| m.load(Ordering::SeqCst)) {
+                    if let Some(lvl) = &cb_level {
+                        lvl.store(0.0f32.to_bits(), Ordering::Relaxed);
+                    }
                     resampler.reset();
                     return;
                 }
                 resampler.push_interleaved(data, |frame| {
+                    if let Some(lvl) = &cb_level {
+                        lvl.store(compute_rms_level(&frame).to_bits(), Ordering::Relaxed);
+                    }
                     let _ = tx.try_send(frame);
                 });
             },
@@ -709,15 +739,24 @@ where
                 &stream_config,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
                     if cb_cancel.is_cancelled() || cb_kill.is_cancelled() {
+                        if let Some(lvl) = &cb_level {
+                            lvl.store(0.0f32.to_bits(), Ordering::Relaxed);
+                        }
                         return;
                     }
-                    if cb_muted.load(Ordering::SeqCst) {
+                    if cb_muted.as_ref().is_some_and(|m| m.load(Ordering::SeqCst)) {
+                        if let Some(lvl) = &cb_level {
+                            lvl.store(0.0f32.to_bits(), Ordering::Relaxed);
+                        }
                         resampler.reset();
                         return;
                     }
                     scratch.clear();
                     scratch.extend(data.iter().map(|&s| s as f32 / 32_768.0));
                     resampler.push_interleaved(&scratch, |frame| {
+                        if let Some(lvl) = &cb_level {
+                            lvl.store(compute_rms_level(&frame).to_bits(), Ordering::Relaxed);
+                        }
                         let _ = tx.try_send(frame);
                     });
                 },
@@ -731,15 +770,24 @@ where
                 &stream_config,
                 move |data: &[u16], _: &cpal::InputCallbackInfo| {
                     if cb_cancel.is_cancelled() || cb_kill.is_cancelled() {
+                        if let Some(lvl) = &cb_level {
+                            lvl.store(0.0f32.to_bits(), Ordering::Relaxed);
+                        }
                         return;
                     }
-                    if cb_muted.load(Ordering::SeqCst) {
+                    if cb_muted.as_ref().is_some_and(|m| m.load(Ordering::SeqCst)) {
+                        if let Some(lvl) = &cb_level {
+                            lvl.store(0.0f32.to_bits(), Ordering::Relaxed);
+                        }
                         resampler.reset();
                         return;
                     }
                     scratch.clear();
                     scratch.extend(data.iter().map(|&s| (s as f32 / 32_768.0) - 1.0));
                     resampler.push_interleaved(&scratch, |frame| {
+                        if let Some(lvl) = &cb_level {
+                            lvl.store(compute_rms_level(&frame).to_bits(), Ordering::Relaxed);
+                        }
                         let _ = tx.try_send(frame);
                     });
                 },
@@ -767,6 +815,8 @@ where
 
     let worker_cancel = cancel.clone();
     let worker_kill = kill_switch;
+    let worker_muted = mic_muted;
+    let worker_level = mic_level;
     let worker = std::thread::Builder::new()
         .name("palito-dive-voice".into())
         .spawn(move || -> VoiceResult<()> {
@@ -776,17 +826,20 @@ where
                         if worker_cancel.is_cancelled() || worker_kill.is_cancelled() {
                             break;
                         }
-                        let event = {
-                            let mut ctrl = controller
-                                .lock()
-                                .expect("voice controller lock poisoned");
-                            ctrl.process_pcm_frame(&frame)?
-                        };
-                        on_event(event);
+                        if worker_muted
+                            .as_ref()
+                            .is_some_and(|m| m.load(Ordering::SeqCst))
+                        {
+                            continue;
+                        }
+                        on_frame(frame);
                     }
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+            }
+            if let Some(lvl) = &worker_level {
+                lvl.store(0.0f32.to_bits(), Ordering::Relaxed);
             }
             Ok(())
         })
@@ -800,6 +853,75 @@ where
         cancel,
         worker: Some(worker),
     })
+}
+
+/// Start live microphone capture via `cpal`, downmix and resample incoming audio to mono
+/// 16 kHz `f32` PCM frames (320 samples / 20 ms), report RMS levels to `mic_level`, and
+/// feed frames into [`VoiceController`].
+#[cfg(feature = "mic")]
+pub fn start_mic_capture_with_meter<F>(
+    controller: Arc<Mutex<VoiceController>>,
+    cancel: CancelFlag,
+    kill_switch: KillSwitchFlag,
+    mic_muted: Option<Arc<AtomicBool>>,
+    mic_level: Option<Arc<AtomicU32>>,
+    mut on_event: F,
+) -> VoiceResult<MicCaptureHandle>
+where
+    F: FnMut(VoiceTurnEvent) + Send + 'static,
+{
+    let effective_muted = mic_muted.unwrap_or_else(|| {
+        controller
+            .lock()
+            .expect("voice controller lock poisoned")
+            .mic_muted_flag()
+    });
+    let worker_muted = Arc::clone(&effective_muted);
+
+    start_mic_capture_frames(
+        cancel,
+        kill_switch,
+        Some(effective_muted),
+        mic_level,
+        move |frame| {
+            let muted = worker_muted.load(Ordering::SeqCst);
+            let event = {
+                let mut ctrl = controller
+                    .lock()
+                    .expect("voice controller lock poisoned");
+                if ctrl.is_mic_muted() != muted {
+                    ctrl.set_mic_muted(muted);
+                }
+                match ctrl.process_pcm_frame(&frame) {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        eprintln!("[palito-dive] voice frame processing error: {err}");
+                        return;
+                    }
+                }
+            };
+            on_event(event);
+        },
+    )
+}
+
+/// Start live microphone capture via `cpal`, downmix and resample incoming audio to mono
+/// 16 kHz `f32` PCM frames (320 samples / 20 ms), and feed them into [`VoiceController`].
+///
+/// Respects `cancel` ([`CancelFlag`]), `kill_switch` ([`KillSwitchFlag`]), and
+/// [`VoiceController::is_mic_muted`]. Each resulting [`VoiceTurnEvent`] is delivered to
+/// `on_event` on the voice worker thread so the real-time `cpal` audio callback never blocks.
+#[cfg(feature = "mic")]
+pub fn start_mic_capture<F>(
+    controller: Arc<Mutex<VoiceController>>,
+    cancel: CancelFlag,
+    kill_switch: KillSwitchFlag,
+    on_event: F,
+) -> VoiceResult<MicCaptureHandle>
+where
+    F: FnMut(VoiceTurnEvent) + Send + 'static,
+{
+    start_mic_capture_with_meter(controller, cancel, kill_switch, None, None, on_event)
 }
 
 #[inline]

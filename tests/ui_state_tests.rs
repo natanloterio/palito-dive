@@ -120,3 +120,41 @@ fn island_command_sender_delivers_commands_and_tracks_busy_state() {
     assert!(!state.submit_command("after close".to_string()));
     assert!(rx.recv().is_err());
 }
+
+#[test]
+fn island_mic_level_clamps_to_unit_interval_and_resets_on_mute() {
+    let state = IslandSharedState::new(CancelFlag::new());
+    assert_eq!(state.mic_level(), 0.0);
+
+    state.set_mic_level(0.42);
+    assert!((state.mic_level() - 0.42).abs() < 1e-6);
+
+    // Clamps below 0.0 and above 1.0.
+    state.set_mic_level(-0.75);
+    assert_eq!(state.mic_level(), 0.0);
+
+    state.set_mic_level(2.5);
+    assert_eq!(state.mic_level(), 1.0);
+
+    // Non-finite values sanitize to 0.0.
+    state.set_mic_level(f32::NAN);
+    assert_eq!(state.mic_level(), 0.0);
+
+    state.set_mic_level(f32::INFINITY);
+    assert_eq!(state.mic_level(), 0.0);
+
+    state.set_mic_level(f32::NEG_INFINITY);
+    assert_eq!(state.mic_level(), 0.0);
+
+    // Muting resets the displayed VU level to 0.0.
+    state.set_mic_level(0.8);
+    assert!((state.mic_level() - 0.8).abs() < 1e-6);
+    state.set_mic_muted(true);
+    assert_eq!(state.mic_level(), 0.0);
+
+    // Atomic handle reflects updates made from another thread/callback.
+    state.set_mic_muted(false);
+    let atomic = state.mic_level_atomic();
+    atomic.store(0.65f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    assert!((state.mic_level() - 0.65).abs() < 1e-6);
+}

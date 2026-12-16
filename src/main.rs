@@ -145,8 +145,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let cli_instruction = cli.instruction.filter(|s| !s.trim().is_empty());
 
     #[cfg(feature = "gui")]
-    if !cli.no_gui && !cli.voice && cli_instruction.is_none() {
-        return run_interactive_floating_island(session, cli.mic_muted);
+    if !cli.no_gui && cli_instruction.is_none() {
+        return run_interactive_floating_island(manager, session, cli.voice, cli.mic_muted);
     }
 
     let instruction = if cli.voice {
@@ -229,7 +229,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(feature = "gui")]
 fn run_interactive_floating_island(
+    manager: Arc<ModelManager>,
     session: Arc<DiveSession>,
+    voice_enabled: bool,
     mic_muted: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let island = IslandSharedState::new(CancelFlag::new())
@@ -242,6 +244,122 @@ fn run_interactive_floating_island(
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     island.attach_command_sender(tx);
+
+    #[cfg(feature = "mic")]
+    let live_mic = if voice_enabled {
+        use palito::audio::{VadConfig, VadDetector, VadEvent};
+        use palito_dive::os::KillSwitchFlag;
+        use palito_dive::voice::start_mic_capture_frames;
+        use std::collections::VecDeque;
+
+        let stt_client = manager.stt(Target::Role(RoleId::from("stt"))).ok();
+        let vad_cfg = VadConfig::default();
+        let pre_roll_cap = vad_cfg.min_speech_frames.saturating_sub(1);
+        let mut vad = VadDetector::new(vad_cfg);
+        let mut pre_roll: VecDeque<Vec<f32>> = VecDeque::with_capacity(pre_roll_cap);
+        let mut utterance_pcm: Vec<f32> = Vec::new();
+        let mic_cancel = CancelFlag::new();
+        let voice_island = island.clone();
+
+        match start_mic_capture_frames(
+            mic_cancel.clone(),
+            KillSwitchFlag::new(),
+            Some(island.mic_muted_atomic()),
+            Some(island.mic_level_atomic()),
+            move |frame| match vad.process_frame(&frame) {
+                VadEvent::Silence => {
+                    if pre_roll_cap > 0 {
+                        if pre_roll.len() == pre_roll_cap {
+                            pre_roll.pop_front();
+                        }
+                        pre_roll.push_back(frame);
+                    }
+                }
+                VadEvent::SpeechStart => {
+                    if stt_client.is_some() {
+                        utterance_pcm.clear();
+                        for pre in pre_roll.drain(..) {
+                            utterance_pcm.extend_from_slice(&pre);
+                        }
+                        utterance_pcm.extend_from_slice(&frame);
+                        if !voice_island.is_busy() {
+                            voice_island.set_status("Hearing speech...");
+                        }
+                    } else if !voice_island.is_busy() {
+                        voice_island
+                            .set_status("Voice detected (configure stt role to transcribe)");
+                    }
+                }
+                VadEvent::SpeechContinue => {
+                    if stt_client.is_some() {
+                        utterance_pcm.extend_from_slice(&frame);
+                    }
+                }
+                VadEvent::SpeechEnd => {
+                    if let Some(stt) = &stt_client {
+                        utterance_pcm.extend_from_slice(&frame);
+                        let pcm = std::mem::take(&mut utterance_pcm);
+                        if !voice_island.is_busy() {
+                            voice_island.set_status("Transcribing...");
+                        }
+                        match stt.transcribe(&pcm, CancelFlag::new()) {
+                            Ok(transcript) => {
+                                let text = transcript.text.trim().to_string();
+                                if !text.is_empty() {
+                                    println!("[palito-dive] voice transcript: '{text}'");
+                                    voice_island.submit_command(text);
+                                } else if !voice_island.is_busy() {
+                                    voice_island.set_status("Listening...");
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("[palito-dive] STT transcription error: {err}");
+                                if !voice_island.is_busy() {
+                                    voice_island.set_status("Listening...");
+                                }
+                            }
+                        }
+                    } else if !voice_island.is_busy() {
+                        voice_island
+                            .set_status("Voice detected (configure stt role to transcribe)");
+                    }
+                }
+            },
+        ) {
+            Ok(handle) => {
+                if !mic_muted {
+                    island.set_mic_active(true);
+                    island.set_status("Listening...");
+                } else {
+                    island.set_status("Ready (Mic muted)");
+                }
+                println!(
+                    "[palito-dive] listening on microphone '{}' ({} Hz, {} ch -> 16 kHz mono)...",
+                    handle.device_name(),
+                    handle.input_sample_rate(),
+                    handle.input_channels()
+                );
+                Some((mic_cancel, handle))
+            }
+            Err(err) => {
+                eprintln!("[palito-dive] warning: failed to start live microphone: {err}");
+                island.set_status("Mic unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(not(feature = "mic"))]
+    {
+        let _ = &manager;
+        if voice_enabled {
+            eprintln!(
+                "[palito-dive] warning: --voice in Floating Island mode requires `--features mic` (or `--features live`)."
+            );
+        }
+    }
 
     let worker_island = island.clone();
     let worker = std::thread::Builder::new()
@@ -274,7 +392,12 @@ fn run_interactive_floating_island(
                 worker_island.reset_cancel();
                 worker_island.set_recording_screen(false);
                 worker_island.set_busy(false);
-                worker_island.set_status("Ready");
+                if voice_enabled && !worker_island.is_mic_muted() {
+                    worker_island.set_mic_active(true);
+                    worker_island.set_status("Listening...");
+                } else {
+                    worker_island.set_status("Ready");
+                }
             }
         })?;
 
@@ -282,6 +405,12 @@ fn run_interactive_floating_island(
         "[palito-dive] Floating Island interactive mode ready. Type a command in the pill or click KILL SWITCH while idle to exit."
     );
     let ui_res = palito_dive::ui::run_floating_island_window(island.clone());
+
+    #[cfg(feature = "mic")]
+    if let Some((mic_cancel, handle)) = live_mic {
+        mic_cancel.cancel();
+        let _ = handle.stop();
+    }
 
     // Close the command channel so the worker thread exits cleanly once idle.
     island.clear_command_sender();
@@ -412,7 +541,7 @@ fn run_voice_loop(
     session: Arc<DiveSession>,
     island: IslandSharedState,
 ) -> Result<(), String> {
-    use palito_dive::voice::start_mic_capture;
+    use palito_dive::voice::start_mic_capture_with_meter;
     use std::sync::Mutex;
 
     let speaker = voice.speaker();
@@ -421,10 +550,12 @@ fn run_voice_loop(
     let controller = Arc::new(Mutex::new(voice));
     let event_island = island.clone();
 
-    let handle = start_mic_capture(
+    let handle = start_mic_capture_with_meter(
         Arc::clone(&controller),
         cancel,
         kill_switch,
+        Some(island.mic_muted_atomic()),
+        Some(island.mic_level_atomic()),
         move |event| match event {
             VoiceTurnEvent::SpeechStarted { barged_in: true } => {
                 event_island.set_status("Barge-in detected...");
