@@ -69,13 +69,14 @@ sample_rate = 16000
 # Local text-to-speech model for spoken confirmations in `--voice` mode.
 [models.tts]
 kind = "tts"
-source = "registry:kokoro-82m"
+source = "registry:outetts-0.3-500m"
+vocoder = "registry:wavtokenizer-large-75"
 residency = "cpu_only"
 cpu_fallback = true
 
 [models.tts.audio]
 sample_rate = 24000
-voice = "af_heart"
+voice = "en_male_1"
 
 # Default logical role bindings (single-model deduplication: planner + grounder share `vlm_4b`).
 [roles]
