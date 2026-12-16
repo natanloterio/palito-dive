@@ -265,7 +265,7 @@ impl WaylandAdapter {
             .await
             .map_err(|e| map_ashpd_error(e, "RemoteDesktop::start"))?
             .response()
-            .map_err(|e| map_ashpd_error(ashpd::Error::Response(e), "RemoteDesktop::start"))?;
+            .map_err(|e| map_ashpd_error(e, "RemoteDesktop::start"))?;
 
         let streams = response.streams().unwrap_or_default();
         let first_stream = streams.first().ok_or_else(|| {
