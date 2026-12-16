@@ -568,9 +568,19 @@ impl WaylandAdapter {
         let session = &portal.session;
         let stream_node_id = portal.stream_node_id;
 
+        // `RemoteDesktop::NotifyPointerMotionAbsolute` takes coordinates relative to the
+        // ScreenCast stream's own `(0, 0)` origin, strictly inside `[0, width) x [0, height)`.
+        let map_to_stream = |coord: NormalizedCoord| -> (f64, f64) {
+            let max_x = (region.width - 1.0).max(0.0);
+            let max_y = (region.height - 1.0).max(0.0);
+            let x = ((coord.u as f64) / 1000.0 * region.width).clamp(0.0, max_x);
+            let y = ((coord.v as f64) / 1000.0 * region.height).clamp(0.0, max_y);
+            (x, y)
+        };
+
         match action {
             UiAction::Move { coord } => {
-                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let (x, y) = map_to_stream(*coord);
                 portal
                     .rt
                     .block_on(rd.notify_pointer_motion_absolute(session, stream_node_id, x, y))
@@ -579,7 +589,7 @@ impl WaylandAdapter {
                     })
             }
             UiAction::Click { coord, button } => {
-                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let (x, y) = map_to_stream(*coord);
                 let btn = mouse_button_to_linux_code(*button);
                 tracker.press_button(*button);
                 let res = portal.rt.block_on(async {
@@ -595,7 +605,7 @@ impl WaylandAdapter {
                 res.map_err(|e| OsError::InjectionFailed(format!("Click via RemoteDesktop: {e}")))
             }
             UiAction::DoubleClick { coord, button } => {
-                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let (x, y) = map_to_stream(*coord);
                 let btn = mouse_button_to_linux_code(*button);
                 tracker.press_button(*button);
                 let res = portal.rt.block_on(async {
@@ -618,7 +628,7 @@ impl WaylandAdapter {
                 })
             }
             UiAction::MouseDown { coord, button } => {
-                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let (x, y) = map_to_stream(*coord);
                 let btn = mouse_button_to_linux_code(*button);
                 portal
                     .rt
@@ -636,7 +646,7 @@ impl WaylandAdapter {
                 Ok(())
             }
             UiAction::MouseUp { coord, button } => {
-                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let (x, y) = map_to_stream(*coord);
                 let btn = mouse_button_to_linux_code(*button);
                 portal
                     .rt
@@ -654,7 +664,7 @@ impl WaylandAdapter {
                 Ok(())
             }
             UiAction::Scroll { coord, dx, dy } => {
-                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let (x, y) = map_to_stream(*coord);
                 let v_steps = scroll_delta_to_discrete_steps(*dy);
                 let h_steps = scroll_delta_to_discrete_steps(*dx);
                 portal
