@@ -251,6 +251,108 @@ pub fn convert_pipewire_buffer_to_rgba(
     Some(rgba)
 }
 
+/// Map a [`MouseButton`] to its Linux evdev button code for `RemoteDesktop::notify_pointer_button`.
+pub fn mouse_button_to_linux_code(button: MouseButton) -> i32 {
+    match button {
+        MouseButton::Left => 0x110,   // BTN_LEFT (272)
+        MouseButton::Right => 0x111,  // BTN_RIGHT (273)
+        MouseButton::Middle => 0x112, // BTN_MIDDLE (274)
+    }
+}
+
+/// Convert a floating-point scroll delta into non-zero discrete wheel steps for
+/// `RemoteDesktop::notify_pointer_axis_discrete`.
+pub fn scroll_delta_to_discrete_steps(delta: f64) -> i32 {
+    if !delta.is_finite() || delta == 0.0 {
+        return 0;
+    }
+    let rounded = delta.round() as i32;
+    if rounded != 0 {
+        rounded
+    } else if delta > 0.0 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Map a Unicode character to its X11 keysym for `RemoteDesktop::notify_keyboard_keysym`.
+pub fn char_to_keysym(ch: char) -> Option<i32> {
+    match ch {
+        '\n' | '\r' => Some(0xFF0D), // XK_Return
+        '\t' => Some(0xFF09),        // XK_Tab
+        '\x08' => Some(0xFF08),      // XK_BackSpace
+        '\x1b' => Some(0xFF1B),      // XK_Escape
+        '\x20'..='\x7E' => Some(ch as i32),
+        '\u{00A0}'..='\u{00FF}' => Some(ch as i32),
+        c if (c as u32) >= 0x0100 && (c as u32) <= 0x10_FFFF => {
+            Some((0x0100_0000u32 | (c as u32)) as i32)
+        }
+        _ => None,
+    }
+}
+
+/// Map a key name (e.g. `"Return"`, `"Ctrl"`, `"a"`, `"F5"`) to its X11 keysym for
+/// `RemoteDesktop::notify_keyboard_keysym`.
+pub fn key_name_to_keysym(name: &str) -> Option<i32> {
+    if name.chars().count() == 1 {
+        return name.chars().next().and_then(char_to_keysym);
+    }
+    match name.trim().to_ascii_lowercase().as_str() {
+        "return" | "enter" | "kp_enter" => Some(0xFF0D),
+        "tab" | "iso_left_tab" => Some(0xFF09),
+        "backspace" | "bksp" => Some(0xFF08),
+        "escape" | "esc" => Some(0xFF1B),
+        "delete" | "del" => Some(0xFFFF),
+        "insert" | "ins" => Some(0xFF63),
+        "space" => Some(0x0020),
+        "up" | "arrowup" => Some(0xFF52),
+        "down" | "arrowdown" => Some(0xFF54),
+        "left" | "arrowleft" => Some(0xFF51),
+        "right" | "arrowright" => Some(0xFF53),
+        "home" => Some(0xFF50),
+        "end" => Some(0xFF57),
+        "pageup" | "page_up" | "prior" => Some(0xFF55),
+        "pagedown" | "page_down" | "next" => Some(0xFF56),
+        "ctrl" | "control" | "control_l" | "lctrl" => Some(0xFFE3),
+        "control_r" | "rctrl" => Some(0xFFE4),
+        "shift" | "shift_l" | "lshift" => Some(0xFFE1),
+        "shift_r" | "rshift" => Some(0xFFE2),
+        "alt" | "alt_l" | "lalt" | "option" => Some(0xFFE9),
+        "alt_r" | "ralt" => Some(0xFFEA),
+        "super" | "super_l" | "meta" | "meta_l" | "cmd" | "command" | "win" => Some(0xFFEB),
+        "super_r" | "meta_r" => Some(0xFFEC),
+        "caps_lock" | "capslock" => Some(0xFFE5),
+        "f1" => Some(0xFFBE),
+        "f2" => Some(0xFFBF),
+        "f3" => Some(0xFFC0),
+        "f4" => Some(0xFFC1),
+        "f5" => Some(0xFFC2),
+        "f6" => Some(0xFFC3),
+        "f7" => Some(0xFFC4),
+        "f8" => Some(0xFFC5),
+        "f9" => Some(0xFFC6),
+        "f10" => Some(0xFFC7),
+        "f11" => Some(0xFFC8),
+        "f12" => Some(0xFFC9),
+        _ => None,
+    }
+}
+
+/// Live `xdg-desktop-portal` `RemoteDesktop` session handle + dedicated Tokio runtime
+/// kept alive for the lifetime of [`WaylandAdapter`] so pointer and keyboard events
+/// can be injected synchronously via `OsAdapter::inject_action`.
+#[cfg(all(feature = "wayland", target_os = "linux"))]
+struct LivePortalHandle {
+    remote_desktop: ashpd::desktop::remote_desktop::RemoteDesktop<'static>,
+    session: ashpd::desktop::Session<
+        'static,
+        ashpd::desktop::remote_desktop::RemoteDesktop<'static>,
+    >,
+    stream_node_id: u32,
+    rt: tokio::runtime::Runtime,
+}
+
 /// Shared latest-frame buffer + condvar notified by the PipeWire stream thread.
 struct PipeWireFrameSlot {
     latest_frame: Mutex<Option<CapturedFrame>>,
@@ -258,7 +360,6 @@ struct PipeWireFrameSlot {
 }
 
 impl PipeWireFrameSlot {
-    #[cfg_attr(not(all(feature = "wayland", target_os = "linux")), allow(dead_code))]
     fn new() -> Self {
         Self {
             latest_frame: Mutex::new(None),
@@ -301,7 +402,7 @@ impl PipeWireFrameSlot {
 }
 
 /// Linux Wayland `OsAdapter` using `xdg-desktop-portal` (`ScreenCast` + `RemoteDesktop`),
-/// PipeWire frame capture, `libei` (`reis`) input injection, and a Floating Island Kill Switch.
+/// PipeWire frame capture, `RemoteDesktop` input injection, and a Floating Island Kill Switch.
 pub struct WaylandAdapter {
     config: WaylandSessionConfig,
     region: Arc<Mutex<RegionRect>>,
@@ -310,9 +411,7 @@ pub struct WaylandAdapter {
     kill_switch: KillSwitchFlag,
     island: FloatingIslandHandle,
     #[cfg(all(feature = "wayland", target_os = "linux"))]
-    _eis_fd: Option<std::os::fd::OwnedFd>,
-    #[cfg(all(feature = "wayland", target_os = "linux"))]
-    _pw_node_id: Option<u32>,
+    live_portal: Option<Mutex<LivePortalHandle>>,
     #[cfg(all(feature = "wayland", target_os = "linux"))]
     pw_terminate_tx: Option<pipewire::channel::Sender<()>>,
     #[cfg(all(feature = "wayland", target_os = "linux"))]
@@ -331,11 +430,41 @@ impl Drop for WaylandAdapter {
                     let _ = handle.join();
                 }
             }
+            if let Some(portal) = self.live_portal.take() {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let _ = std::thread::spawn(move || drop(portal));
+                } else {
+                    drop(portal);
+                }
+            }
         }
     }
 }
 
 impl WaylandAdapter {
+    /// Construct a headless `WaylandAdapter` with no live portal session (for unit tests).
+    pub fn new_headless(config: WaylandSessionConfig, region: RegionRect) -> Self {
+        let kill_switch = KillSwitchFlag::new();
+        let island = FloatingIslandHandle::new(kill_switch.clone(), config.island_title.clone());
+        if !config.floating_island_enabled {
+            island.close();
+        }
+        Self {
+            config,
+            region: Arc::new(Mutex::new(region)),
+            frame_slot: Arc::new(PipeWireFrameSlot::new()),
+            input_tracker: Mutex::new(WaylandInputTracker::default()),
+            kill_switch,
+            island,
+            #[cfg(all(feature = "wayland", target_os = "linux"))]
+            live_portal: None,
+            #[cfg(all(feature = "wayland", target_os = "linux"))]
+            pw_terminate_tx: None,
+            #[cfg(all(feature = "wayland", target_os = "linux"))]
+            pw_thread: Mutex::new(None),
+        }
+    }
+
     /// Returns the adapter's current logical `ei_region` rectangle.
     pub fn active_region(&self) -> RegionRect {
         *self.region.lock().expect("wayland region lock poisoned")
@@ -357,13 +486,286 @@ impl WaylandAdapter {
     }
 
     /// Connect to `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast`), acquire the PipeWire
-    /// stream + `libei` EIS socket, and launch the Floating Island Kill Switch controller.
+    /// stream and live `RemoteDesktop` session, and launch the Floating Island Kill Switch controller.
     #[cfg(all(feature = "wayland", target_os = "linux"))]
     pub async fn connect(config: WaylandSessionConfig) -> OsResult<Self> {
-        use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
-        use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
-        use ashpd::enumflags2::BitFlags;
+        let allow_pointer = config.allow_pointer;
+        let allow_keyboard = config.allow_keyboard;
+        let multiple_sources = config.multiple_sources;
 
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("palito-dive-portal-connect".to_string())
+            .spawn(move || {
+                let res = connect_portal_blocking(allow_pointer, allow_keyboard, multiple_sources);
+                let _ = tx.send(res);
+            })
+            .map_err(|err| {
+                OsError::Unavailable(format!("failed to spawn portal handshake thread: {err}"))
+            })?;
+
+        let (portal_handle, pw_fd, region_rect) = rx.recv().map_err(|_| {
+            OsError::Unavailable(
+                "portal handshake thread terminated before returning session".into(),
+            )
+        })??;
+
+        let pw_node_id = portal_handle.stream_node_id;
+        let region = Arc::new(Mutex::new(region_rect));
+        let frame_slot = Arc::new(PipeWireFrameSlot::new());
+
+        let (pw_terminate_tx, pw_thread) = spawn_pipewire_capture_thread(
+            pw_fd,
+            pw_node_id,
+            Arc::clone(&region),
+            Arc::clone(&frame_slot),
+        )?;
+
+        let kill_switch = KillSwitchFlag::new();
+        let island = FloatingIslandHandle::new(kill_switch.clone(), config.island_title.clone());
+        if !config.floating_island_enabled {
+            island.close();
+        }
+
+        Ok(Self {
+            config,
+            region,
+            frame_slot,
+            input_tracker: Mutex::new(WaylandInputTracker::default()),
+            kill_switch,
+            island,
+            live_portal: Some(Mutex::new(portal_handle)),
+            pw_terminate_tx: Some(pw_terminate_tx),
+            pw_thread: Mutex::new(Some(pw_thread)),
+        })
+    }
+
+    /// Stub constructor when compiled without `--features wayland` (or on non-Linux hosts).
+    #[cfg(not(all(feature = "wayland", target_os = "linux")))]
+    pub fn connect(_config: WaylandSessionConfig) -> OsResult<Self> {
+        Err(OsError::Unavailable(
+            "WaylandAdapter requires Linux with `--features wayland` enabled".into(),
+        ))
+    }
+
+    /// Push a captured frame into the adapter's latest-frame buffer (used by the PipeWire
+    /// receiver callback and integration tests).
+    pub fn push_frame(&self, frame: CapturedFrame) {
+        self.frame_slot.push_pipewire_frame(frame);
+    }
+
+    #[cfg(all(feature = "wayland", target_os = "linux"))]
+    fn inject_via_portal(
+        &self,
+        portal: &LivePortalHandle,
+        action: &UiAction,
+        region: RegionRect,
+        tracker: &mut WaylandInputTracker,
+    ) -> OsResult<()> {
+        use ashpd::desktop::remote_desktop::{Axis, KeyState};
+
+        let rd = &portal.remote_desktop;
+        let session = &portal.session;
+        let stream_node_id = portal.stream_node_id;
+
+        match action {
+            UiAction::Move { coord } => {
+                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                portal
+                    .rt
+                    .block_on(rd.notify_pointer_motion_absolute(session, stream_node_id, x, y))
+                    .map_err(|e| {
+                        OsError::InjectionFailed(format!("notify_pointer_motion_absolute: {e}"))
+                    })
+            }
+            UiAction::Click { coord, button } => {
+                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let btn = mouse_button_to_linux_code(*button);
+                tracker.press_button(*button);
+                let res = portal.rt.block_on(async {
+                    rd.notify_pointer_motion_absolute(session, stream_node_id, x, y)
+                        .await?;
+                    rd.notify_pointer_button(session, btn, KeyState::Pressed)
+                        .await?;
+                    rd.notify_pointer_button(session, btn, KeyState::Released)
+                        .await?;
+                    Ok::<(), ashpd::Error>(())
+                });
+                tracker.release_button(*button);
+                res.map_err(|e| OsError::InjectionFailed(format!("Click via RemoteDesktop: {e}")))
+            }
+            UiAction::DoubleClick { coord, button } => {
+                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let btn = mouse_button_to_linux_code(*button);
+                tracker.press_button(*button);
+                let res = portal.rt.block_on(async {
+                    rd.notify_pointer_motion_absolute(session, stream_node_id, x, y)
+                        .await?;
+                    for i in 0..2 {
+                        rd.notify_pointer_button(session, btn, KeyState::Pressed)
+                            .await?;
+                        rd.notify_pointer_button(session, btn, KeyState::Released)
+                            .await?;
+                        if i == 0 {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                    Ok::<(), ashpd::Error>(())
+                });
+                tracker.release_button(*button);
+                res.map_err(|e| {
+                    OsError::InjectionFailed(format!("DoubleClick via RemoteDesktop: {e}"))
+                })
+            }
+            UiAction::MouseDown { coord, button } => {
+                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let btn = mouse_button_to_linux_code(*button);
+                portal
+                    .rt
+                    .block_on(async {
+                        rd.notify_pointer_motion_absolute(session, stream_node_id, x, y)
+                            .await?;
+                        rd.notify_pointer_button(session, btn, KeyState::Pressed)
+                            .await?;
+                        Ok::<(), ashpd::Error>(())
+                    })
+                    .map_err(|e| {
+                        OsError::InjectionFailed(format!("MouseDown via RemoteDesktop: {e}"))
+                    })?;
+                tracker.press_button(*button);
+                Ok(())
+            }
+            UiAction::MouseUp { coord, button } => {
+                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let btn = mouse_button_to_linux_code(*button);
+                portal
+                    .rt
+                    .block_on(async {
+                        rd.notify_pointer_motion_absolute(session, stream_node_id, x, y)
+                            .await?;
+                        rd.notify_pointer_button(session, btn, KeyState::Released)
+                            .await?;
+                        Ok::<(), ashpd::Error>(())
+                    })
+                    .map_err(|e| {
+                        OsError::InjectionFailed(format!("MouseUp via RemoteDesktop: {e}"))
+                    })?;
+                tracker.release_button(*button);
+                Ok(())
+            }
+            UiAction::Scroll { coord, dx, dy } => {
+                let (x, y) = crate::os::map_normalized_to_region(*coord, region);
+                let v_steps = scroll_delta_to_discrete_steps(*dy);
+                let h_steps = scroll_delta_to_discrete_steps(*dx);
+                portal
+                    .rt
+                    .block_on(async {
+                        rd.notify_pointer_motion_absolute(session, stream_node_id, x, y)
+                            .await?;
+                        if v_steps != 0 {
+                            rd.notify_pointer_axis_discrete(session, Axis::Vertical, v_steps)
+                                .await?;
+                        }
+                        if h_steps != 0 {
+                            rd.notify_pointer_axis_discrete(session, Axis::Horizontal, h_steps)
+                                .await?;
+                        }
+                        Ok::<(), ashpd::Error>(())
+                    })
+                    .map_err(|e| {
+                        OsError::InjectionFailed(format!("Scroll via RemoteDesktop: {e}"))
+                    })
+            }
+            UiAction::TypeText { text } => {
+                portal
+                    .rt
+                    .block_on(async {
+                        for ch in text.chars() {
+                            if let Some(keysym) = char_to_keysym(ch) {
+                                rd.notify_keyboard_keysym(session, keysym, KeyState::Pressed)
+                                    .await?;
+                                rd.notify_keyboard_keysym(session, keysym, KeyState::Released)
+                                    .await?;
+                            }
+                        }
+                        Ok::<(), ashpd::Error>(())
+                    })
+                    .map_err(|e| {
+                        OsError::InjectionFailed(format!("TypeText via RemoteDesktop: {e}"))
+                    })
+            }
+            UiAction::KeyPress { key } => {
+                let keysym = key_name_to_keysym(key).ok_or_else(|| {
+                    OsError::InvalidInput(format!("unsupported Wayland key name: {key:?}"))
+                })?;
+                tracker.press_key(key.clone());
+                let res = portal.rt.block_on(async {
+                    rd.notify_keyboard_keysym(session, keysym, KeyState::Pressed)
+                        .await?;
+                    rd.notify_keyboard_keysym(session, keysym, KeyState::Released)
+                        .await?;
+                    Ok::<(), ashpd::Error>(())
+                });
+                tracker.release_key(key);
+                res.map_err(|e| {
+                    OsError::InjectionFailed(format!("KeyPress({key}) via RemoteDesktop: {e}"))
+                })
+            }
+            UiAction::KeyCombo { keys } => {
+                let mut resolved = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let keysym = key_name_to_keysym(key).ok_or_else(|| {
+                        OsError::InvalidInput(format!("unsupported Wayland key name: {key:?}"))
+                    })?;
+                    resolved.push((key.as_str(), keysym));
+                }
+                for (key, _) in &resolved {
+                    tracker.press_key((*key).to_string());
+                }
+                let res = portal.rt.block_on(async {
+                    for &(_, keysym) in &resolved {
+                        rd.notify_keyboard_keysym(session, keysym, KeyState::Pressed)
+                            .await?;
+                    }
+                    for &(_, keysym) in resolved.iter().rev() {
+                        rd.notify_keyboard_keysym(session, keysym, KeyState::Released)
+                            .await?;
+                    }
+                    Ok::<(), ashpd::Error>(())
+                });
+                for (key, _) in resolved.iter().rev() {
+                    tracker.release_key(key);
+                }
+                res.map_err(|e| {
+                    OsError::InjectionFailed(format!("KeyCombo via RemoteDesktop: {e}"))
+                })
+            }
+            UiAction::Wait { millis } => {
+                std::thread::sleep(Duration::from_millis(*millis));
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "wayland", target_os = "linux"))]
+fn connect_portal_blocking(
+    allow_pointer: bool,
+    allow_keyboard: bool,
+    multiple_sources: bool,
+) -> OsResult<(LivePortalHandle, std::os::fd::OwnedFd, RegionRect)> {
+    use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
+    use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+    use ashpd::enumflags2::BitFlags;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| {
+            OsError::Unavailable(format!("failed to build portal tokio runtime: {err}"))
+        })?;
+
+    let (remote_desktop, session, pw_node_id, pw_fd, region_rect) = rt.block_on(async {
         let remote_desktop = RemoteDesktop::new()
             .await
             .map_err(|e| map_ashpd_error(e, "RemoteDesktop::new"))?;
@@ -377,10 +779,10 @@ impl WaylandAdapter {
             .map_err(|e| map_ashpd_error(e, "RemoteDesktop::create_session"))?;
 
         let mut devices = BitFlags::empty();
-        if config.allow_pointer {
+        if allow_pointer {
             devices |= DeviceType::Pointer;
         }
-        if config.allow_keyboard {
+        if allow_keyboard {
             devices |= DeviceType::Keyboard;
         }
 
@@ -394,7 +796,7 @@ impl WaylandAdapter {
                 &session,
                 CursorMode::Embedded,
                 SourceType::Monitor | SourceType::Window,
-                config.multiple_sources,
+                multiple_sources,
                 None,
                 ashpd::desktop::PersistMode::DoNot,
             )
@@ -421,60 +823,27 @@ impl WaylandAdapter {
             .await
             .map_err(|e| map_ashpd_error(e, "Screencast::open_pipe_wire_remote"))?;
 
-        let eis_fd = remote_desktop
-            .connect_to_eis(&session)
-            .await
-            .map_err(|e| map_ashpd_error(e, "RemoteDesktop::connect_to_eis"))?;
-
-        let region = Arc::new(Mutex::new(RegionRect {
+        let region_rect = RegionRect {
             x: ox as f64,
             y: oy as f64,
             width: w as f64,
             height: h as f64,
             scale: 1.0,
-        }));
-        let frame_slot = Arc::new(PipeWireFrameSlot::new());
+        };
 
-        let (pw_terminate_tx, pw_thread) = spawn_pipewire_capture_thread(
-            pw_fd,
-            pw_node_id,
-            Arc::clone(&region),
-            Arc::clone(&frame_slot),
-        )?;
+        Ok::<_, OsError>((remote_desktop, session, pw_node_id, pw_fd, region_rect))
+    })?;
 
-        let kill_switch = KillSwitchFlag::new();
-        let island = FloatingIslandHandle::new(kill_switch.clone(), config.island_title.clone());
-        if !config.floating_island_enabled {
-            island.close();
-        }
-
-        Ok(Self {
-            config,
-            region,
-            frame_slot,
-            input_tracker: Mutex::new(WaylandInputTracker::default()),
-            kill_switch,
-            island,
-            _eis_fd: Some(eis_fd),
-            _pw_node_id: Some(pw_node_id),
-            pw_terminate_tx: Some(pw_terminate_tx),
-            pw_thread: Mutex::new(Some(pw_thread)),
-        })
-    }
-
-    /// Stub constructor when compiled without `--features wayland` (or on non-Linux hosts).
-    #[cfg(not(all(feature = "wayland", target_os = "linux")))]
-    pub fn connect(_config: WaylandSessionConfig) -> OsResult<Self> {
-        Err(OsError::Unavailable(
-            "WaylandAdapter requires Linux with `--features wayland` enabled".into(),
-        ))
-    }
-
-    /// Push a captured frame into the adapter's latest-frame buffer (used by the PipeWire
-    /// receiver callback and integration tests).
-    pub fn push_frame(&self, frame: CapturedFrame) {
-        self.frame_slot.push_pipewire_frame(frame);
-    }
+    Ok((
+        LivePortalHandle {
+            remote_desktop,
+            session,
+            stream_node_id: pw_node_id,
+            rt,
+        },
+        pw_fd,
+        region_rect,
+    ))
 }
 
 #[cfg(all(feature = "wayland", target_os = "linux"))]
@@ -829,11 +1198,24 @@ impl OsAdapter for WaylandAdapter {
             ));
         }
 
+        if let UiAction::Wait { millis } = action {
+            std::thread::sleep(Duration::from_millis(*millis));
+            return Ok(());
+        }
+
         let region = self.active_region();
         let mut tracker = self
             .input_tracker
             .lock()
             .expect("wayland input_tracker lock poisoned");
+
+        #[cfg(all(feature = "wayland", target_os = "linux"))]
+        if let Some(portal_mutex) = &self.live_portal {
+            let portal = portal_mutex
+                .lock()
+                .expect("wayland live_portal lock poisoned");
+            return self.inject_via_portal(&portal, action, region, &mut tracker);
+        }
 
         match action {
             UiAction::Move { coord } => {
@@ -884,7 +1266,7 @@ impl OsAdapter for WaylandAdapter {
                 Ok(())
             }
             UiAction::Wait { millis } => {
-                std::thread::sleep(std::time::Duration::from_millis(*millis));
+                std::thread::sleep(Duration::from_millis(*millis));
                 Ok(())
             }
         }
@@ -895,7 +1277,33 @@ impl OsAdapter for WaylandAdapter {
             .input_tracker
             .lock()
             .expect("wayland input_tracker lock poisoned");
-        let _releases = tracker.drain_releases();
+        let releases = tracker.drain_releases();
+        #[cfg(all(feature = "wayland", target_os = "linux"))]
+        if let Some(portal_mutex) = &self.live_portal {
+            use ashpd::desktop::remote_desktop::KeyState;
+            let portal = portal_mutex
+                .lock()
+                .expect("wayland live_portal lock poisoned");
+            portal.rt.block_on(async {
+                for button in &releases.buttons {
+                    let btn = mouse_button_to_linux_code(*button);
+                    let _ = portal
+                        .remote_desktop
+                        .notify_pointer_button(&portal.session, btn, KeyState::Released)
+                        .await;
+                }
+                for key in &releases.keys {
+                    if let Some(keysym) = key_name_to_keysym(key) {
+                        let _ = portal
+                            .remote_desktop
+                            .notify_keyboard_keysym(&portal.session, keysym, KeyState::Released)
+                            .await;
+                    }
+                }
+            });
+        }
+        #[cfg(not(all(feature = "wayland", target_os = "linux")))]
+        let _ = releases;
         Ok(())
     }
 
@@ -1145,5 +1553,93 @@ mod tests {
         assert_eq!(frame.sequence, 1);
         assert_eq!(frame.rgba, vec![255, 0, 0, 255]);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn linux_button_codes_and_scroll_steps_map_correctly() {
+        assert_eq!(mouse_button_to_linux_code(MouseButton::Left), 272);
+        assert_eq!(mouse_button_to_linux_code(MouseButton::Right), 273);
+        assert_eq!(mouse_button_to_linux_code(MouseButton::Middle), 274);
+
+        assert_eq!(scroll_delta_to_discrete_steps(0.0), 0);
+        assert_eq!(scroll_delta_to_discrete_steps(f64::NAN), 0);
+        assert_eq!(scroll_delta_to_discrete_steps(0.2), 1);
+        assert_eq!(scroll_delta_to_discrete_steps(-0.2), -1);
+        assert_eq!(scroll_delta_to_discrete_steps(3.0), 3);
+        assert_eq!(scroll_delta_to_discrete_steps(-2.6), -3);
+    }
+
+    #[test]
+    fn keysym_mapping_covers_ascii_specials_and_modifiers() {
+        assert_eq!(char_to_keysym('a'), Some(0x61));
+        assert_eq!(char_to_keysym('A'), Some(0x41));
+        assert_eq!(char_to_keysym(' '), Some(0x20));
+        assert_eq!(char_to_keysym('\n'), Some(0xFF0D));
+        assert_eq!(char_to_keysym('\t'), Some(0xFF09));
+
+        assert_eq!(key_name_to_keysym("Return"), Some(0xFF0D));
+        assert_eq!(key_name_to_keysym("enter"), Some(0xFF0D));
+        assert_eq!(key_name_to_keysym("Escape"), Some(0xFF1B));
+        assert_eq!(key_name_to_keysym("Ctrl"), Some(0xFFE3));
+        assert_eq!(key_name_to_keysym("Shift_L"), Some(0xFFE1));
+        assert_eq!(key_name_to_keysym("Super"), Some(0xFFEB));
+        assert_eq!(key_name_to_keysym("F5"), Some(0xFFC2));
+        assert_eq!(key_name_to_keysym("c"), Some(0x63));
+        assert_eq!(key_name_to_keysym(" "), Some(0x20));
+        assert_eq!(key_name_to_keysym("NoSuchKeyName"), None);
+    }
+
+    #[test]
+    fn headless_adapter_executes_actions_and_respects_kill_switch() {
+        let region = RegionRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+        };
+        let adapter = WaylandAdapter::new_headless(WaylandSessionConfig::default(), region);
+        let coord = crate::os::NormalizedCoord::new(500, 500).unwrap();
+
+        adapter.inject_action(&UiAction::Move { coord }).unwrap();
+        adapter
+            .inject_action(&UiAction::Click {
+                coord,
+                button: MouseButton::Left,
+            })
+            .unwrap();
+        adapter
+            .inject_action(&UiAction::DoubleClick {
+                coord,
+                button: MouseButton::Right,
+            })
+            .unwrap();
+        adapter
+            .inject_action(&UiAction::Scroll {
+                coord,
+                dx: 0.0,
+                dy: -3.0,
+            })
+            .unwrap();
+        adapter
+            .inject_action(&UiAction::TypeText {
+                text: "hello\n".into(),
+            })
+            .unwrap();
+        adapter
+            .inject_action(&UiAction::KeyCombo {
+                keys: vec!["Ctrl".into(), "c".into()],
+            })
+            .unwrap();
+        adapter
+            .inject_action(&UiAction::Wait { millis: 1 })
+            .unwrap();
+        adapter.flush_pending_input().unwrap();
+
+        adapter.kill_switch_flag().cancel();
+        let err = adapter
+            .inject_action(&UiAction::Move { coord })
+            .unwrap_err();
+        assert!(matches!(err, OsError::InjectionFailed(_)));
     }
 }
