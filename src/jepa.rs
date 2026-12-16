@@ -40,6 +40,12 @@ pub trait JepaEncoder: Send + Sync {
 
     /// Encode a semantic target description into a query vector of length `dim`.
     fn encode_query(&self, target_desc: &str, dim: usize) -> Vec<f32>;
+
+    /// Whether [`JepaDecisionGrounder`] should regress sub-patch coordinates via soft-argmax
+    /// (`true` when trained decision head weights are loaded) rather than discrete argmax.
+    fn uses_soft_argmax(&self) -> bool {
+        false
+    }
 }
 
 /// Single-pass non-autoregressive decision head that scores every patch in a [`PatchGrid`]
@@ -130,6 +136,93 @@ impl JepaDecisionHead {
             .clamp(0.0, max_norm) as u16;
         Ok(NormalizedCoord::clamped(u, v))
     }
+
+    /// Regress sub-patch normalized `[0, 1000]` coordinates via differentiable soft-argmax
+    /// over scaled dot-product patch logits, matching `VJepa2DecisionHead.forward`.
+    pub fn predict_coord_soft_argmax(
+        &self,
+        grid: &PatchGrid,
+        query: &[f32],
+    ) -> AgentResult<NormalizedCoord> {
+        if grid.grid_w == 0 || grid.grid_h == 0 || grid.dim == 0 {
+            return Err(AgentError::InvalidAction(
+                "JEPA patch grid must have non-zero dimensions".into(),
+            ));
+        }
+        let patch_count = grid
+            .grid_w
+            .checked_mul(grid.grid_h)
+            .ok_or_else(|| AgentError::InvalidAction("JEPA patch grid size overflow".into()))?;
+        let expected_len = patch_count
+            .checked_mul(grid.dim)
+            .ok_or_else(|| AgentError::InvalidAction("JEPA patch grid size overflow".into()))?;
+        if grid.embeddings.len() < expected_len {
+            return Err(AgentError::InvalidAction(format!(
+                "JEPA patch grid embeddings too short: expected at least {expected_len}, got {}",
+                grid.embeddings.len()
+            )));
+        }
+        if query.len() < grid.dim {
+            return Err(AgentError::InvalidAction(format!(
+                "JEPA query embedding too short: expected at least {}, got {}",
+                grid.dim,
+                query.len()
+            )));
+        }
+
+        let inv_scale = 1.0f32 / (grid.dim as f32).sqrt();
+        let q = &query[..grid.dim];
+        let mut logits = Vec::with_capacity(patch_count);
+        let mut max_logit = f32::NEG_INFINITY;
+
+        for idx in 0..patch_count {
+            let offset = idx * grid.dim;
+            let patch = &grid.embeddings[offset..offset + grid.dim];
+            let logit = dot_f32(patch, q) * inv_scale;
+            if !logit.is_finite() {
+                return Err(AgentError::InvalidAction(
+                    "JEPA decision head produced non-finite attention scores".into(),
+                ));
+            }
+            if logit > max_logit {
+                max_logit = logit;
+            }
+            logits.push(logit);
+        }
+
+        let mut weight_sum = 0.0f64;
+        let mut u_sum = 0.0f64;
+        let mut v_sum = 0.0f64;
+        let inv_w = 1.0 / (grid.grid_w as f64);
+        let inv_h = 1.0 / (grid.grid_h as f64);
+
+        for gy in 0..grid.grid_h {
+            let v_center = (gy as f64 + 0.5) * inv_h;
+            let row_base = gy * grid.grid_w;
+            for gx in 0..grid.grid_w {
+                let w = ((logits[row_base + gx] - max_logit) as f64).exp();
+                let u_center = (gx as f64 + 0.5) * inv_w;
+                weight_sum += w;
+                u_sum += w * u_center;
+                v_sum += w * v_center;
+            }
+        }
+
+        if !weight_sum.is_finite() || weight_sum <= 0.0 {
+            return Err(AgentError::InvalidAction(
+                "JEPA decision head produced degenerate softmax weights".into(),
+            ));
+        }
+
+        let max_norm = NORMALIZED_MAX as f64;
+        let u = ((u_sum / weight_sum) * max_norm)
+            .round()
+            .clamp(0.0, max_norm) as u16;
+        let v = ((v_sum / weight_sum) * max_norm)
+            .round()
+            .clamp(0.0, max_norm) as u16;
+        Ok(NormalizedCoord::clamped(u, v))
+    }
 }
 
 /// Non-autoregressive [`Grounder`] powered by a [`JepaEncoder`] and [`JepaDecisionHead`].
@@ -171,7 +264,11 @@ impl<E: JepaEncoder> Grounder for JepaDecisionGrounder<E> {
         }
         let grid = self.encoder.encode_frame(frame)?;
         let query = self.encoder.encode_query(&plan.target_desc, grid.dim);
-        self.head.predict_coord(&grid, &query)
+        if self.encoder.uses_soft_argmax() {
+            self.head.predict_coord_soft_argmax(&grid, &query)
+        } else {
+            self.head.predict_coord(&grid, &query)
+        }
     }
 }
 
@@ -824,6 +921,18 @@ impl SafetensorsVJepa2Encoder {
         Ok(self)
     }
 
+    /// Load both V-JEPA 2 patch-embedding weights (`encoder.embeddings.patch_embeddings.proj.*`)
+    /// and trained `DecisionHead` weights (`head.{patch_proj,query_proj}.*`) from a single
+    /// bundled `.safetensors` file.
+    pub fn from_bundled_safetensors(path: &Path, config: VJepa2Config) -> AgentResult<Self> {
+        Self::from_safetensors(path, config)?.with_decision_head(path)
+    }
+
+    /// Return `true` if trained `DecisionHead` projection weights are attached.
+    pub fn has_decision_head(&self) -> bool {
+        self.decision_head.is_some()
+    }
+
     /// Return the encoder configuration.
     pub fn config(&self) -> VJepa2Config {
         self.config
@@ -960,46 +1069,79 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// Deterministic feature-hashed text query vector (L2-normalized) for semantic target descriptions.
-fn hash_text_query(target_desc: &str, dim: usize) -> Vec<f32> {
-    let mut v = vec![0.0f32; dim];
+#[inline]
+fn fnv1a_64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Encode a target description into a deterministic L2-normalized `dim`-d query vector.
+///
+/// Matches `training/train_vjepa_head.py::encode_query_features` bit-for-bit:
+/// signed 64-bit FNV-1a feature hashing over lowercase whitespace-normalized `w:<word>` tokens
+/// and `c:<3-char>` character trigrams over `format!(" {text} ")`, followed by L2 normalization
+/// when `norm > 1e-8`. Returns all-zeros when `target_desc` is empty/whitespace or `dim == 0`.
+pub fn encode_query_features(target_desc: &str, dim: usize) -> Vec<f32> {
+    let mut vec = vec![0.0f32; dim];
     if dim == 0 {
-        return v;
+        return vec;
     }
 
-    let lowered = target_desc.to_ascii_lowercase();
-    let mut has_token = false;
-    for token in lowered.split(|c: char| !c.is_alphanumeric()) {
-        if token.is_empty() {
-            continue;
-        }
-        has_token = true;
-        // FNV-1a 64-bit hash for deterministic cross-platform feature hashing.
-        let mut h: u64 = 0xcbf29ce484222325;
-        for &b in token.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        let idx = (h as usize) % dim;
-        let sign = if (h >> 63) == 0 { 1.0f32 } else { -1.0f32 };
-        v[idx] += sign;
+    let lowered = target_desc.trim().to_lowercase();
+    let words: Vec<&str> = lowered.split_whitespace().collect();
+    if words.is_empty() {
+        return vec;
     }
 
-    if !has_token {
-        v[0] = 1.0;
-        return v;
+    let text = words.join(" ");
+    let dim_u64 = dim as u64;
+    let mut feat_buf = String::new();
+
+    for word in &words {
+        feat_buf.clear();
+        feat_buf.push_str("w:");
+        feat_buf.push_str(word);
+        let digest = fnv1a_64(feat_buf.as_bytes());
+        let bucket = (digest % dim_u64) as usize;
+        let sign = if ((digest >> 63) & 1) == 0 {
+            1.0f32
+        } else {
+            -1.0f32
+        };
+        vec[bucket] += sign;
     }
 
-    let norm_sq: f32 = v.iter().map(|&x| x * x).sum();
-    if norm_sq > 0.0 {
-        let inv_norm = 1.0 / norm_sq.sqrt();
-        for x in &mut v {
-            *x *= inv_norm;
+    let padded = format!(" {text} ");
+    let chars: Vec<char> = padded.chars().collect();
+    if chars.len() >= 3 {
+        for win in chars.windows(3) {
+            feat_buf.clear();
+            feat_buf.push_str("c:");
+            feat_buf.push(win[0]);
+            feat_buf.push(win[1]);
+            feat_buf.push(win[2]);
+            let digest = fnv1a_64(feat_buf.as_bytes());
+            let bucket = (digest % dim_u64) as usize;
+            let sign = if ((digest >> 63) & 1) == 0 {
+                1.0f32
+            } else {
+                -1.0f32
+            };
+            vec[bucket] += sign;
         }
-    } else {
-        v[0] = 1.0;
     }
-    v
+
+    let norm = vec.iter().map(|&x| x * x).sum::<f32>().sqrt();
+    if norm > 1e-8 {
+        for x in &mut vec {
+            *x /= norm;
+        }
+    }
+    vec
 }
 
 impl JepaEncoder for SafetensorsVJepa2Encoder {
@@ -1107,13 +1249,303 @@ impl JepaEncoder for SafetensorsVJepa2Encoder {
             return Vec::new();
         }
         if let Some(dh) = &self.decision_head {
-            let raw = hash_text_query(target_desc, dh.query_proj.in_dim);
+            let raw = encode_query_features(target_desc, dh.query_proj.in_dim);
             let mut projected = vec![0.0f32; dh.query_proj.out_dim];
             dh.query_proj.project(&raw, &mut projected);
             projected.resize(dim, 0.0);
             projected
         } else {
-            hash_text_query(target_desc, dim)
+            encode_query_features(target_desc, dim)
         }
+    }
+
+    fn uses_soft_argmax(&self) -> bool {
+        self.has_decision_head()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os::RegionRect;
+    use serde_json::{Map, Value, json};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "palito_dive_unit_{label}_{}_{nanos}.safetensors",
+            std::process::id()
+        ))
+    }
+
+    fn write_safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+        let mut header = Map::new();
+        header.insert("__metadata__".to_string(), json!({"format": "pt"}));
+
+        let mut offset = 0usize;
+        let mut payload = Vec::new();
+        for (name, dtype, shape, bytes) in tensors {
+            let start = offset;
+            let end = start + bytes.len();
+            header.insert(
+                (*name).to_string(),
+                json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+            payload.extend_from_slice(bytes);
+            offset = end;
+        }
+
+        let header_bytes = serde_json::to_vec(&Value::Object(header)).expect("serialize header");
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&payload);
+        fs::write(path, file_bytes).expect("write synthetic safetensors");
+    }
+
+    fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn test_encode_query_features_matches_python_fnv1a_reference() {
+        let dim = 256usize;
+        let vec = encode_query_features("Click Red Close Button", dim);
+        assert_eq!(vec.len(), dim);
+
+        let norm = vec.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-5,
+            "expected unit L2 norm (~1.0), got {norm}"
+        );
+
+        // Independently reproduce Python's exact feature list and FNV-1a hashing.
+        let mut expected = vec![0.0f32; dim];
+        let text = "click red close button";
+        let mut features: Vec<String> = text.split(' ').map(|w| format!("w:{w}")).collect();
+        let padded = format!(" {text} ");
+        let chars: Vec<char> = padded.chars().collect();
+        for win in chars.windows(3) {
+            let tri: String = win.iter().collect();
+            features.push(format!("c:{tri}"));
+        }
+        for feat in &features {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in feat.as_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            let bucket = (h % (dim as u64)) as usize;
+            let sign = if ((h >> 63) & 1) == 0 { 1.0f32 } else { -1.0f32 };
+            expected[bucket] += sign;
+        }
+        let exp_norm = expected.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        for x in &mut expected {
+            *x /= exp_norm;
+        }
+
+        let max_abs_diff = vec
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_diff < 1e-6,
+            "Rust encode_query_features diverged from Python reference: max_abs_diff={max_abs_diff}"
+        );
+
+        // Whitespace-only input must return all-zeros with no NaN.
+        let empty_vec = encode_query_features("   ", dim);
+        assert_eq!(empty_vec.len(), dim);
+        assert!(empty_vec.iter().all(|&x| x == 0.0 && x.is_finite()));
+
+        // Zero dim must return empty vec.
+        assert!(encode_query_features("Click", 0).is_empty());
+    }
+
+    #[test]
+    fn test_predict_coord_soft_argmax_subpatch_interpolation() {
+        // 2x2 grid, dim=2:
+        // Top-left (0,0) center=(250, 250) and top-right (1,0) center=(750, 250)
+        // both carry equal high embeddings [20.0, 0.0]; bottom row carries [0.0, 0.0].
+        let grid = PatchGrid {
+            grid_w: 2,
+            grid_h: 2,
+            dim: 2,
+            embeddings: vec![
+                20.0, 0.0, // (0, 0)
+                20.0, 0.0, // (1, 0)
+                0.0, 0.0,  // (0, 1)
+                0.0, 0.0,  // (1, 1)
+            ],
+        };
+        let head = JepaDecisionHead::new();
+        let coord = head
+            .predict_coord_soft_argmax(&grid, &[1.0, 0.0])
+            .expect("soft-argmax must succeed");
+
+        assert_eq!(
+            coord.u, 500,
+            "expected smooth midpoint u=500 between (0,0) and (1,0), got {}",
+            coord.u
+        );
+        assert_eq!(
+            coord.v, 250,
+            "expected v=250 on top row, got {}",
+            coord.v
+        );
+
+        // All-zero query must produce uniform softmax -> center (500, 500), never NaN.
+        let center = head
+            .predict_coord_soft_argmax(&grid, &[0.0, 0.0])
+            .expect("zero-query soft-argmax must succeed");
+        assert_eq!(center.u, 500);
+        assert_eq!(center.v, 500);
+    }
+
+    #[test]
+    fn test_bundled_safetensors_roundtrip_and_grounder_uses_soft_argmax() {
+        // 2x2 patch grid (image_size=8, patch_size=4), hidden_size=4, head_dim=4, query_dim=4.
+        let cfg = VJepa2Config {
+            image_size: 8,
+            patch_size: 4,
+            hidden_size: 4,
+            tubelet_size: 2,
+        };
+        let spatial = cfg.patch_size * cfg.patch_size;
+        let patch_in_dim = 3 * spatial;
+
+        // Collapsed 2D patch weight [hidden_size, 3 * patch_size * patch_size]:
+        // hidden[0] responds positively to mean brightness.
+        let mut enc_weight = vec![0.0f32; cfg.hidden_size * patch_in_dim];
+        for i in 0..patch_in_dim {
+            enc_weight[i] = 1.0 / (patch_in_dim as f32);
+        }
+        let enc_bias = vec![0.0f32; cfg.hidden_size];
+
+        // head.patch_proj [4, 4]: amplifies hidden[0] by 10.0 so softmax is sharp.
+        let mut patch_proj_w = vec![0.0f32; 4 * 4];
+        patch_proj_w[0] = 10.0;
+        let patch_proj_b = vec![0.0f32; 4];
+
+        // head.query_proj [4, 4] + bias: maps any query to [1.0, 0, 0, 0].
+        let query_proj_w = vec![0.0f32; 4 * 4];
+        let query_proj_b = vec![1.0f32, 0.0, 0.0, 0.0];
+
+        let bundled_path = unique_temp_path("bundled");
+        write_safetensors(
+            &bundled_path,
+            &[
+                (
+                    "encoder.embeddings.patch_embeddings.proj.weight",
+                    "F32",
+                    vec![cfg.hidden_size, patch_in_dim],
+                    f32_to_le_bytes(&enc_weight),
+                ),
+                (
+                    "encoder.embeddings.patch_embeddings.proj.bias",
+                    "F32",
+                    vec![cfg.hidden_size],
+                    f32_to_le_bytes(&enc_bias),
+                ),
+                (
+                    "head.patch_proj.weight",
+                    "F32",
+                    vec![4, cfg.hidden_size],
+                    f32_to_le_bytes(&patch_proj_w),
+                ),
+                (
+                    "head.patch_proj.bias",
+                    "F32",
+                    vec![4],
+                    f32_to_le_bytes(&patch_proj_b),
+                ),
+                (
+                    "head.query_proj.weight",
+                    "F32",
+                    vec![4, 4],
+                    f32_to_le_bytes(&query_proj_w),
+                ),
+                (
+                    "head.query_proj.bias",
+                    "F32",
+                    vec![4],
+                    f32_to_le_bytes(&query_proj_b),
+                ),
+            ],
+        );
+
+        let encoder = SafetensorsVJepa2Encoder::from_bundled_safetensors(&bundled_path, cfg)
+            .expect("from_bundled_safetensors must succeed");
+        assert!(encoder.has_decision_head());
+        assert!(encoder.uses_soft_argmax());
+
+        // 8x8 frame: entire top half (both top-left and top-right patches) is bright white,
+        // bottom half is dark. Soft-argmax must interpolate horizontally to u=500, v=250.
+        let mut rgba = vec![0u8; 8 * 8 * 4];
+        for y in 0..8usize {
+            let val = if y < 4 { 255u8 } else { 0u8 };
+            for x in 0..8usize {
+                let idx = (y * 8 + x) * 4;
+                rgba[idx] = val;
+                rgba[idx + 1] = val;
+                rgba[idx + 2] = val;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let frame = CapturedFrame {
+            width: 8,
+            height: 8,
+            rgba,
+            region: RegionRect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+                scale: 1.0,
+            },
+            sequence: 1,
+        };
+
+        let grounder = JepaDecisionGrounder::new(encoder);
+        let plan = PlanStep {
+            thought: "Click top bar".into(),
+            target_desc: "Top bright bar".into(),
+            action: "click".into(),
+            text: None,
+        };
+        let cancel = CancelFlag::new();
+        let c1 = grounder
+            .ground(&plan, &frame, &cancel)
+            .expect("bundled grounder must succeed");
+        let c2 = grounder
+            .ground(&plan, &frame, &cancel)
+            .expect("bundled grounder must be deterministic");
+        assert_eq!(c1, c2);
+        assert_eq!(
+            c1.u, 500,
+            "expected soft-argmax midpoint u=500 across bright top row, got {}",
+            c1.u
+        );
+        assert_eq!(
+            c1.v, 250,
+            "expected soft-argmax v=250 on bright top row, got {}",
+            c1.v
+        );
+
+        let _ = fs::remove_file(&bundled_path);
     }
 }
