@@ -1,9 +1,12 @@
 use clap::{Parser, Subcommand};
-use palito::manager::{HardwareProbe, Manifest, ModelManager, ResolvedManifest, RoleId, Target};
+use palito::manager::{
+    CancelFlag, HardwareProbe, Manifest, ModelManager, ResolvedManifest, RoleId, Target,
+};
 use palito_dive::agent::{DiveSession, DiveSessionConfig, UnifiedSingleModelAgent};
 use palito_dive::doctor::run_doctor;
 use palito_dive::os::wayland::{WaylandAdapter, WaylandSessionConfig};
 use palito_dive::os::{OsAdapter, PlatformAdapterFactory};
+use palito_dive::ui::IslandSharedState;
 use palito_dive::voice::{VoiceConfig, VoiceController, VoiceTurnEvent};
 use std::fs;
 use std::io::{self, Read};
@@ -48,6 +51,10 @@ struct Cli {
     /// Start with microphone muted when --voice is enabled.
     #[arg(long, default_value_t = false)]
     mic_muted: bool,
+
+    /// Disable the always-on-top Floating Island GUI window (useful for headless/CI runs).
+    #[arg(long, default_value_t = false)]
+    no_gui: bool,
 
     /// Print the startup banner (active OsAdapter, ModelManager roles, Kill Switch info) and exit without connecting to live desktop portals or running an instruction.
     #[arg(long, default_value_t = false)]
@@ -135,17 +142,108 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
     ));
 
-    if cli.voice {
-        let stt = manager.stt(Target::Role(RoleId::from("stt")))?;
+    let instruction = if cli.voice {
+        cli.instruction.filter(|s| !s.trim().is_empty())
+    } else {
+        match cli.instruction {
+            Some(text) if !text.trim().is_empty() => Some(text),
+            _ => {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf)?;
+                let trimmed = buf.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(
+                        "no instruction provided (pass --instruction <text> or pipe via stdin)"
+                            .into(),
+                    );
+                }
+                Some(trimmed)
+            }
+        }
+    };
+
+    let island = IslandSharedState::new(CancelFlag::new())
+        .with_kill_switch(session.os().kill_switch_flag());
+    island.set_mic_muted(cli.mic_muted);
+    island.set_recording_screen(true);
+    island.set_mic_active(cli.voice && !cli.mic_muted);
+    island.set_status(if cli.voice {
+        "Listening..."
+    } else {
+        "Running..."
+    });
+
+    let voice_enabled = cli.voice;
+    let mic_muted = cli.mic_muted;
+    let _no_gui = cli.no_gui;
+
+    #[cfg(feature = "gui")]
+    if !_no_gui {
+        let worker_island = island.clone();
+        let worker = std::thread::Builder::new()
+            .name("palito-dive-agent".to_string())
+            .spawn(move || {
+                let res = execute_agent_work(
+                    manager,
+                    session,
+                    voice_enabled,
+                    mic_muted,
+                    instruction,
+                    worker_island.clone(),
+                );
+                worker_island.request_close();
+                res
+            })?;
+
+        let ui_res = palito_dive::ui::run_floating_island_window(island.clone());
+        if !island.should_close() {
+            island.trigger_kill_switch();
+        }
+        let worker_res = worker
+            .join()
+            .map_err(|_| "palito-dive agent thread panicked".to_string())?;
+        ui_res?;
+        worker_res?;
+        return Ok(());
+    }
+
+    execute_agent_work(
+        manager,
+        session,
+        voice_enabled,
+        mic_muted,
+        instruction,
+        island,
+    )?;
+    Ok(())
+}
+
+fn execute_agent_work(
+    manager: Arc<ModelManager>,
+    session: Arc<DiveSession>,
+    voice_enabled: bool,
+    mic_muted: bool,
+    instruction: Option<String>,
+    island: IslandSharedState,
+) -> Result<(), String> {
+    if voice_enabled {
+        let stt = manager
+            .stt(Target::Role(RoleId::from("stt")))
+            .map_err(|e| e.to_string())?;
         let tts = manager.tts(Target::Role(RoleId::from("tts"))).ok();
         let mut voice =
             VoiceController::new(Arc::clone(&session), stt, tts, VoiceConfig::default());
-        if cli.mic_muted {
+        if mic_muted {
             voice.set_mic_muted(true);
         }
 
-        if let Some(instruction) = cli.instruction.filter(|s| !s.trim().is_empty()) {
-            let report = session.run_instruction(&instruction)?;
+        if let Some(instruction) = instruction {
+            island.set_status("Executing instruction...");
+            let report = session
+                .run_instruction_with_cancel(&instruction, island.cancel_flag())
+                .map_err(|e| e.to_string())?;
+            island.set_step(report.steps_executed, format!("{:?}", report.stop_reason));
+            island.set_status(format!("Finished: {:?}", report.stop_reason));
             println!(
                 "palito-dive finished: {:?} ({} steps executed)",
                 report.stop_reason, report.steps_executed
@@ -160,25 +258,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
 
-        return run_voice_loop(voice, Arc::clone(&session));
+        return run_voice_loop(voice, Arc::clone(&session), island);
     }
 
-    let instruction = match cli.instruction {
-        Some(text) if !text.trim().is_empty() => text,
-        _ => {
-            let mut buf = String::new();
-            io::stdin().read_to_string(&mut buf)?;
-            let trimmed = buf.trim().to_string();
-            if trimmed.is_empty() {
-                return Err(
-                    "no instruction provided (pass --instruction <text> or pipe via stdin)".into(),
-                );
-            }
-            trimmed
-        }
-    };
-
-    let report = session.run_instruction(&instruction)?;
+    let instruction = instruction.ok_or_else(|| {
+        "no instruction provided (pass --instruction <text> or pipe via stdin)".to_string()
+    })?;
+    island.set_status("Executing instruction...");
+    let report = session
+        .run_instruction_with_cancel(&instruction, island.cancel_flag())
+        .map_err(|e| e.to_string())?;
+    island.set_step(report.steps_executed, format!("{:?}", report.stop_reason));
+    island.set_status(format!("Finished: {:?}", report.stop_reason));
     println!(
         "palito-dive finished: {:?} ({} steps executed)",
         report.stop_reason, report.steps_executed
@@ -242,15 +333,16 @@ fn print_startup_banner(
 fn run_voice_loop(
     voice: VoiceController,
     session: Arc<DiveSession>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use palito::manager::CancelFlag;
+    island: IslandSharedState,
+) -> Result<(), String> {
     use palito_dive::voice::start_mic_capture;
     use std::sync::Mutex;
 
     let speaker = voice.speaker();
     let kill_switch = session.os().kill_switch_flag();
-    let cancel = CancelFlag::new();
+    let cancel = island.cancel_flag();
     let controller = Arc::new(Mutex::new(voice));
+    let event_island = island.clone();
 
     let handle = start_mic_capture(
         Arc::clone(&controller),
@@ -258,9 +350,15 @@ fn run_voice_loop(
         kill_switch,
         move |event| match event {
             VoiceTurnEvent::SpeechStarted { barged_in: true } => {
+                event_island.set_status("Barge-in detected...");
                 println!("[palito-dive] voice barge-in detected; preempted active turn/TTS.");
             }
+            VoiceTurnEvent::SpeechStarted { barged_in: false } => {
+                event_island.set_status("Hearing speech...");
+            }
             VoiceTurnEvent::TurnCompleted { transcript, report } => {
+                event_island.set_step(report.steps_executed, transcript.text.clone());
+                event_island.set_status("Listening...");
                 println!(
                     "palito-dive voice turn '{}': {:?} ({} steps executed)",
                     transcript.text, report.stop_reason, report.steps_executed
@@ -275,7 +373,8 @@ fn run_voice_loop(
             }
             _ => {}
         },
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
 
     println!(
         "[palito-dive] listening on microphone '{}' ({} Hz, {} ch -> 16 kHz mono)...",
@@ -283,7 +382,7 @@ fn run_voice_loop(
         handle.input_sample_rate(),
         handle.input_channels()
     );
-    handle.wait()?;
+    handle.wait().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -291,7 +390,8 @@ fn run_voice_loop(
 fn run_voice_loop(
     mut voice: VoiceController,
     _session: Arc<DiveSession>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    island: IslandSharedState,
+) -> Result<(), String> {
     eprintln!(
         "[palito-dive] info: compiled without `--features mic`; reading 16 kHz mono f32le PCM from stdin (rebuild with `--features live` for live microphone capture)."
     );
@@ -299,15 +399,22 @@ fn run_voice_loop(
     let mut stdin = io::stdin().lock();
     let mut raw_buf = [0u8; 320 * 4];
     loop {
+        if island.is_cancelled() {
+            break;
+        }
+        voice.set_mic_muted(island.is_mic_muted());
         match stdin.read_exact(&mut raw_buf) {
             Ok(()) => {
                 let frame: Vec<f32> = raw_buf
                     .chunks_exact(4)
                     .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                     .collect();
-                if let VoiceTurnEvent::TurnCompleted { transcript, report } =
-                    voice.process_pcm_frame(&frame)?
+                if let VoiceTurnEvent::TurnCompleted { transcript, report } = voice
+                    .process_pcm_frame(&frame)
+                    .map_err(|e| e.to_string())?
                 {
+                    island.set_step(report.steps_executed, transcript.text.clone());
+                    island.set_status("Listening...");
                     println!(
                         "palito-dive voice turn '{}': {:?} ({} steps executed)",
                         transcript.text, report.stop_reason, report.steps_executed
@@ -319,7 +426,7 @@ fn run_voice_loop(
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err.to_string()),
         }
     }
     Ok(())
