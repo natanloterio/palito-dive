@@ -1034,3 +1034,59 @@ grounder = "smollm2"
         );
     }
 }
+
+#[test]
+fn test_debug_mode_runs_cleanly_on_multi_step_session() {
+    let os = Arc::new(MockOsAdapter::with_frame(sample_frame()));
+    let planner = Arc::new(ScriptedPlanner::new(vec![
+        PlanStep {
+            thought: "Open application launcher".into(),
+            target_desc: "Launcher icon".into(),
+            action: "click".into(),
+            text: None,
+        },
+        PlanStep {
+            thought: "Type browser name".into(),
+            target_desc: "Search field".into(),
+            action: "type_text".into(),
+            text: Some("firefox".into()),
+        },
+        PlanStep {
+            thought: "Press Enter to launch".into(),
+            target_desc: "Return".into(),
+            action: "key_press".into(),
+            text: Some("Return".into()),
+        },
+        PlanStep {
+            thought: "Browser launched".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+    let grounder = Arc::new(ScriptedGrounder::new(vec![
+        NormalizedCoord::new(50, 950).unwrap(),
+        NormalizedCoord::new(500, 120).unwrap(),
+        NormalizedCoord::new(500, 120).unwrap(),
+    ]));
+
+    let session = DiveSession::new(
+        os.clone(),
+        planner,
+        grounder,
+        DiveSessionConfig {
+            max_steps: 10,
+            record_dir: None,
+        },
+    )
+    .with_max_stuck_steps(0)
+    .with_debug(true);
+
+    let report = session
+        .run_instruction("Open Firefox")
+        .expect("multi-step debug session must complete cleanly");
+
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert_eq!(report.steps_executed, 3);
+    assert_eq!(os.recorded_actions().len(), 3);
+}

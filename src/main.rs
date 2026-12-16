@@ -61,6 +61,10 @@ struct Cli {
     /// Print the startup banner (active OsAdapter, ModelManager roles, Kill Switch info) and exit without connecting to live desktop portals or running an instruction.
     #[arg(long, default_value_t = false)]
     live_demo_dry_run: bool,
+
+    /// Emit detailed per-step agent reasoning, grounding, and OS action logs.
+    #[arg(long)]
+    pub debug: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -128,27 +132,37 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let tts_configured = resolved.roles.contains_key(&RoleId::from("tts"));
     let manager = ModelManager::from_manifest(resolved.clone())?;
     let agent = Arc::new(UnifiedSingleModelAgent::new(Arc::clone(&manager)));
 
     let (os, adapter_desc) = connect_wayland_adapter(WaylandSessionConfig::default())?;
     print_startup_banner(&adapter_desc, &resolved, cli.voice, cli.mic_muted);
 
-    let session = Arc::new(DiveSession::new(
-        os,
-        agent.clone(),
-        agent,
-        DiveSessionConfig {
-            max_steps: cli.max_steps,
-            record_dir: cli.record,
-        },
-    ));
+    let session = Arc::new(
+        DiveSession::new(
+            os,
+            agent.clone(),
+            agent,
+            DiveSessionConfig {
+                max_steps: cli.max_steps,
+                record_dir: cli.record,
+            },
+        )
+        .with_debug(cli.debug),
+    );
 
     let cli_instruction = cli.instruction.filter(|s| !s.trim().is_empty());
 
     #[cfg(feature = "gui")]
     if !cli.no_gui && cli_instruction.is_none() {
-        return run_interactive_floating_island(manager, session, cli.voice, cli.mic_muted);
+        return run_interactive_floating_island(
+            manager,
+            session,
+            cli.voice,
+            cli.mic_muted,
+            tts_configured,
+        );
     }
 
     let instruction = if cli.voice {
@@ -198,6 +212,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     session,
                     voice_enabled,
                     mic_muted,
+                    tts_configured,
                     instruction,
                     worker_island.clone(),
                 );
@@ -223,6 +238,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         session,
         voice_enabled,
         mic_muted,
+        tts_configured,
         instruction,
         island,
     )?;
@@ -244,6 +260,7 @@ fn run_interactive_floating_island(
     session: Arc<DiveSession>,
     voice_enabled: bool,
     mic_muted: bool,
+    tts_configured: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let island = IslandSharedState::new(CancelFlag::new())
         .with_kill_switch(session.os().kill_switch_flag());
@@ -254,13 +271,19 @@ fn run_interactive_floating_island(
     island.set_status("Ready");
 
     #[cfg(feature = "mic")]
-    let tts = if voice_enabled {
-        manager.tts(Target::Role(RoleId::from("tts"))).ok()
+    let tts = if voice_enabled && tts_configured {
+        match manager.tts(Target::Role(RoleId::from("tts"))) {
+            Ok(client) => Some(client),
+            Err(err) => {
+                eprintln!("[palito-dive] warning: failed to load TTS role 'tts': {err}");
+                None
+            }
+        }
     } else {
         None
     };
     #[cfg(not(feature = "mic"))]
-    let _ = (&manager, voice_enabled);
+    let _ = (&manager, voice_enabled, tts_configured);
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     island.attach_command_sender(tx);
@@ -272,7 +295,13 @@ fn run_interactive_floating_island(
         use palito_dive::voice::start_mic_capture_frames;
         use std::collections::VecDeque;
 
-        let stt_client = manager.stt(Target::Role(RoleId::from("stt"))).ok();
+        let stt_client = match manager.stt(Target::Role(RoleId::from("stt"))) {
+            Ok(client) => Some(client),
+            Err(err) => {
+                eprintln!("[palito-dive] warning: failed to load STT role 'stt': {err}");
+                None
+            }
+        };
         let default_vad_cfg = VadConfig::default();
         let pre_roll_cap = default_vad_cfg.min_speech_frames.saturating_sub(1);
         let mut vad: Option<VadDetector> = None;
@@ -523,6 +552,7 @@ fn execute_agent_work(
     session: Arc<DiveSession>,
     voice_enabled: bool,
     mic_muted: bool,
+    tts_configured: bool,
     instruction: Option<String>,
     island: IslandSharedState,
 ) -> Result<(), String> {
@@ -530,7 +560,17 @@ fn execute_agent_work(
         let stt = manager
             .stt(Target::Role(RoleId::from("stt")))
             .map_err(|e| e.to_string())?;
-        let tts = manager.tts(Target::Role(RoleId::from("tts"))).ok();
+        let tts = if tts_configured {
+            match manager.tts(Target::Role(RoleId::from("tts"))) {
+                Ok(client) => Some(client),
+                Err(err) => {
+                    eprintln!("[palito-dive] warning: failed to load TTS role 'tts': {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut voice =
             VoiceController::new(Arc::clone(&session), stt, tts, VoiceConfig::default());
         if mic_muted {

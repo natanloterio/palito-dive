@@ -675,6 +675,7 @@ pub struct DiveSession {
     two_pass_crop_size: Option<u32>,
     max_stuck_steps: usize,
     stuck_diff_threshold: f32,
+    debug: bool,
 }
 
 impl DiveSession {
@@ -692,7 +693,14 @@ impl DiveSession {
             two_pass_crop_size: None,
             max_stuck_steps: DEFAULT_MAX_STUCK_STEPS,
             stuck_diff_threshold: DEFAULT_STUCK_DIFF_THRESHOLD,
+            debug: false,
         }
+    }
+
+    /// Enable or disable per-step `[DEBUG]` agent reasoning, grounding, and OS action logs.
+    pub fn with_debug(mut self, debug: bool) -> Self {
+        self.debug = debug;
+        self
     }
 
     /// Enable two-pass coarse-to-fine crop-to-click grounding with a `crop_size x crop_size`
@@ -753,38 +761,43 @@ impl DiveSession {
 
         for step in 0..self.config.max_steps {
             if self.check_cancelled(&kill_switch, &cancel) {
-                return Ok(SessionReport {
-                    stop_reason: SessionStopReason::Cancelled,
-                    steps_executed: history.len(),
+                return Ok(self.finish_report(
+                    SessionStopReason::Cancelled,
                     history,
                     trajectory_path,
-                });
+                ));
             }
 
             let frame = self.os.capture_frame()?;
-
-            if self.check_cancelled(&kill_switch, &cancel) {
-                return Ok(SessionReport {
-                    stop_reason: SessionStopReason::Cancelled,
-                    steps_executed: history.len(),
-                    history,
-                    trajectory_path,
-                });
+            if self.debug {
+                eprintln!(
+                    "[DEBUG] [step {step}] capturing frame ({}x{}) ...",
+                    frame.width, frame.height
+                );
             }
 
-            if self.max_stuck_steps > 0
-                && let Some(ref prev) = prev_frame
-            {
-                let diff = frame_diff_ratio(prev, &frame);
-                if diff < self.stuck_diff_threshold {
+            if self.check_cancelled(&kill_switch, &cancel) {
+                return Ok(self.finish_report(
+                    SessionStopReason::Cancelled,
+                    history,
+                    trajectory_path,
+                ));
+            }
+
+            let frame_diff = prev_frame
+                .as_ref()
+                .map(|prev| frame_diff_ratio(prev, &frame))
+                .unwrap_or(1.0);
+
+            if self.max_stuck_steps > 0 && prev_frame.is_some() {
+                if frame_diff < self.stuck_diff_threshold {
                     consecutive_stuck_steps += 1;
                     if consecutive_stuck_steps >= self.max_stuck_steps {
-                        return Ok(SessionReport {
-                            stop_reason: SessionStopReason::StuckDetected,
-                            steps_executed: history.len(),
+                        return Ok(self.finish_report(
+                            SessionStopReason::StuckDetected,
                             history,
                             trajectory_path,
-                        });
+                        ));
                     }
                 } else {
                     consecutive_stuck_steps = 0;
@@ -797,32 +810,36 @@ impl DiveSession {
                 | Err(AgentError::Manager(ManagerError::Cancelled)) => {
                     cancel.cancel();
                     let _ = self.os.flush_pending_input();
-                    return Ok(SessionReport {
-                        stop_reason: SessionStopReason::Cancelled,
-                        steps_executed: history.len(),
+                    return Ok(self.finish_report(
+                        SessionStopReason::Cancelled,
                         history,
                         trajectory_path,
-                    });
+                    ));
                 }
                 Err(err) => return Err(err),
             };
 
+            if self.debug {
+                eprintln!(
+                    "[DEBUG] [step {step}] planner reasoning: thought=\"{}\" target=\"{}\" action={:?}",
+                    plan.thought, plan.target_desc, plan.action
+                );
+            }
+
             if self.check_cancelled(&kill_switch, &cancel) {
-                return Ok(SessionReport {
-                    stop_reason: SessionStopReason::Cancelled,
-                    steps_executed: history.len(),
+                return Ok(self.finish_report(
+                    SessionStopReason::Cancelled,
                     history,
                     trajectory_path,
-                });
+                ));
             }
 
             if plan.action.trim().eq_ignore_ascii_case("done") {
-                return Ok(SessionReport {
-                    stop_reason: SessionStopReason::Completed,
-                    steps_executed: history.len(),
+                return Ok(self.finish_report(
+                    SessionStopReason::Completed,
                     history,
                     trajectory_path,
-                });
+                ));
             }
 
             let coarse = match self.grounder.ground(&plan, &frame, &cancel) {
@@ -831,23 +848,21 @@ impl DiveSession {
                 | Err(AgentError::Manager(ManagerError::Cancelled)) => {
                     cancel.cancel();
                     let _ = self.os.flush_pending_input();
-                    return Ok(SessionReport {
-                        stop_reason: SessionStopReason::Cancelled,
-                        steps_executed: history.len(),
+                    return Ok(self.finish_report(
+                        SessionStopReason::Cancelled,
                         history,
                         trajectory_path,
-                    });
+                    ));
                 }
                 Err(err) => return Err(err),
             };
 
             if self.check_cancelled(&kill_switch, &cancel) {
-                return Ok(SessionReport {
-                    stop_reason: SessionStopReason::Cancelled,
-                    steps_executed: history.len(),
+                return Ok(self.finish_report(
+                    SessionStopReason::Cancelled,
                     history,
                     trajectory_path,
-                });
+                ));
             }
 
             let coord = if let Some(crop_size) = self.two_pass_crop_size
@@ -863,29 +878,34 @@ impl DiveSession {
                     | Err(AgentError::Manager(ManagerError::Cancelled)) => {
                         cancel.cancel();
                         let _ = self.os.flush_pending_input();
-                        return Ok(SessionReport {
-                            stop_reason: SessionStopReason::Cancelled,
-                            steps_executed: history.len(),
+                        return Ok(self.finish_report(
+                            SessionStopReason::Cancelled,
                             history,
                             trajectory_path,
-                        });
+                        ));
                     }
                     Err(err) => return Err(err),
                 };
 
                 if self.check_cancelled(&kill_switch, &cancel) {
-                    return Ok(SessionReport {
-                        stop_reason: SessionStopReason::Cancelled,
-                        steps_executed: history.len(),
+                    return Ok(self.finish_report(
+                        SessionStopReason::Cancelled,
                         history,
                         trajectory_path,
-                    });
+                    ));
                 }
 
                 reproject_crop_coord(fine, crop, frame.width, frame.height)
             } else {
                 coarse
             };
+
+            if self.debug {
+                eprintln!(
+                    "[DEBUG] [step {step}] grounder result: ({}, {}) | frame_diff={frame_diff:.4} | stuck_count={consecutive_stuck_steps}",
+                    coord.u, coord.v
+                );
+            }
 
             let schema = ActionSchema {
                 thought: plan.thought,
@@ -898,15 +918,17 @@ impl DiveSession {
             let ui_action = schema.to_ui_action()?;
 
             if self.check_cancelled(&kill_switch, &cancel) {
-                return Ok(SessionReport {
-                    stop_reason: SessionStopReason::Cancelled,
-                    steps_executed: history.len(),
+                return Ok(self.finish_report(
+                    SessionStopReason::Cancelled,
                     history,
                     trajectory_path,
-                });
+                ));
             }
 
             if let Some(action) = ui_action {
+                if self.debug {
+                    eprintln!("[DEBUG] [step {step}] executing OS action: {action:?}");
+                }
                 self.os.inject_action(&action)?;
             }
 
@@ -918,12 +940,29 @@ impl DiveSession {
             prev_frame = Some(frame);
         }
 
-        Ok(SessionReport {
-            stop_reason: SessionStopReason::MaxStepsReached,
-            steps_executed: history.len(),
+        Ok(self.finish_report(
+            SessionStopReason::MaxStepsReached,
             history,
             trajectory_path,
-        })
+        ))
+    }
+
+    fn finish_report(
+        &self,
+        stop_reason: SessionStopReason,
+        history: Vec<ActionSchema>,
+        trajectory_path: Option<PathBuf>,
+    ) -> SessionReport {
+        let steps_executed = history.len();
+        if self.debug {
+            eprintln!("[DEBUG] session stopped: {stop_reason:?} after {steps_executed} steps");
+        }
+        SessionReport {
+            stop_reason,
+            steps_executed,
+            history,
+            trajectory_path,
+        }
     }
 
     fn check_cancelled(&self, kill_switch: &KillSwitchFlag, cancel: &CancelFlag) -> bool {
