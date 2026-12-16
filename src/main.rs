@@ -149,7 +149,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 record_dir: cli.record,
             },
         )
-        .with_debug(cli.debug),
+        .with_debug(cli.debug)
+        .with_two_pass_crop(512),
     );
 
     let cli_instruction = cli.instruction.filter(|s| !s.trim().is_empty());
