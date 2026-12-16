@@ -2,7 +2,9 @@ use clap::{Parser, Subcommand};
 use palito::manager::{
     CancelFlag, HardwareProbe, Manifest, ModelManager, ResolvedManifest, RoleId, Target,
 };
-use palito_dive::agent::{DiveSession, DiveSessionConfig, UnifiedSingleModelAgent};
+use palito_dive::agent::{
+    DiveSession, DiveSessionConfig, SessionStopReason, UnifiedSingleModelAgent,
+};
 use palito_dive::doctor::run_doctor;
 use palito_dive::os::wayland::{WaylandAdapter, WaylandSessionConfig};
 use palito_dive::os::{OsAdapter, PlatformAdapterFactory};
@@ -227,6 +229,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn spoken_confirmation_for_stop_reason(reason: SessionStopReason) -> &'static str {
+    match reason {
+        SessionStopReason::Completed => "Done.",
+        SessionStopReason::Cancelled
+        | SessionStopReason::MaxStepsReached
+        | SessionStopReason::StuckDetected => "Stopped.",
+    }
+}
+
 #[cfg(feature = "gui")]
 fn run_interactive_floating_island(
     manager: Arc<ModelManager>,
@@ -241,6 +252,15 @@ fn run_interactive_floating_island(
     island.set_mic_active(false);
     island.set_busy(false);
     island.set_status("Ready");
+
+    #[cfg(feature = "mic")]
+    let tts = if voice_enabled {
+        manager.tts(Target::Role(RoleId::from("tts"))).ok()
+    } else {
+        None
+    };
+    #[cfg(not(feature = "mic"))]
+    let _ = (&manager, voice_enabled);
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     island.attach_command_sender(tx);
@@ -365,14 +385,22 @@ fn run_interactive_floating_island(
     let worker = std::thread::Builder::new()
         .name("palito-dive-interactive".to_string())
         .spawn(move || {
+            #[cfg(feature = "mic")]
+            let mut active_tts_cancel: Option<CancelFlag> = None;
+
             while let Ok(cmd) = rx.recv() {
+                #[cfg(feature = "mic")]
+                if let Some(prev_tts) = active_tts_cancel.take() {
+                    prev_tts.cancel();
+                }
+
                 let cancel = worker_island.reset_cancel();
                 worker_island.set_busy(true);
                 worker_island.set_recording_screen(true);
                 worker_island.set_step(0, "");
                 worker_island.set_status("Running...");
 
-                match session.run_instruction_with_cancel(&cmd, cancel) {
+                let spoken = match session.run_instruction_with_cancel(&cmd, cancel) {
                     Ok(report) => {
                         worker_island
                             .set_step(report.steps_executed, format!("{:?}", report.stop_reason));
@@ -383,13 +411,15 @@ fn run_interactive_floating_island(
                         if let Some(path) = report.trajectory_path {
                             println!("trajectory written to: {}", path.display());
                         }
+                        spoken_confirmation_for_stop_reason(report.stop_reason)
                     }
                     Err(err) => {
                         eprintln!("palito-dive error: {err}");
+                        "Stopped."
                     }
-                }
+                };
 
-                worker_island.reset_cancel();
+                let tts_cancel = worker_island.reset_cancel();
                 worker_island.set_recording_screen(false);
                 worker_island.set_busy(false);
                 if voice_enabled && !worker_island.is_mic_muted() {
@@ -398,6 +428,31 @@ fn run_interactive_floating_island(
                 } else {
                     worker_island.set_status("Ready");
                 }
+
+                #[cfg(feature = "mic")]
+                if let Some(tts_client) = tts.clone() {
+                    active_tts_cancel = Some(tts_cancel.clone());
+                    let text = spoken.to_string();
+                    std::thread::spawn(move || {
+                        let request = palito::audio::TtsRequest {
+                            text,
+                            voice: None,
+                            speed: 1.0,
+                        };
+                        if let Err(err) =
+                            palito_dive::voice::play_tts_stream(&tts_client, request, tts_cancel)
+                        {
+                            eprintln!("[palito-dive] TTS playback error: {err}");
+                        }
+                    });
+                }
+                #[cfg(not(feature = "mic"))]
+                let _ = (spoken, tts_cancel);
+            }
+
+            #[cfg(feature = "mic")]
+            if let Some(prev_tts) = active_tts_cancel.take() {
+                prev_tts.cancel();
             }
         })?;
 
@@ -445,23 +500,40 @@ fn execute_agent_work(
 
         if let Some(instruction) = instruction {
             island.set_status("Executing instruction...");
-            let report = session
-                .run_instruction_with_cancel(&instruction, island.cancel_flag())
-                .map_err(|e| e.to_string())?;
-            island.set_step(report.steps_executed, format!("{:?}", report.stop_reason));
-            island.set_status(format!("Finished: {:?}", report.stop_reason));
-            println!(
-                "palito-dive finished: {:?} ({} steps executed)",
-                report.stop_reason, report.steps_executed
-            );
-            if let Some(path) = report.trajectory_path {
-                println!("trajectory written to: {}", path.display());
+            match session.run_instruction_with_cancel(&instruction, island.cancel_flag()) {
+                Ok(report) => {
+                    island.set_step(report.steps_executed, format!("{:?}", report.stop_reason));
+                    island.set_status(format!("Finished: {:?}", report.stop_reason));
+                    println!(
+                        "palito-dive finished: {:?} ({} steps executed)",
+                        report.stop_reason, report.steps_executed
+                    );
+                    if let Some(path) = report.trajectory_path {
+                        println!("trajectory written to: {}", path.display());
+                    }
+                    if voice.speaker().is_available() {
+                        let summary = spoken_confirmation_for_stop_reason(report.stop_reason);
+                        #[cfg(feature = "mic")]
+                        if let Err(err) = voice.speaker().speak_live(summary) {
+                            eprintln!("[palito-dive] TTS playback error: {err}");
+                        }
+                        #[cfg(not(feature = "mic"))]
+                        let _ = voice.speak_confirmation(summary, |_frame| {});
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    if voice.speaker().is_available() {
+                        #[cfg(feature = "mic")]
+                        if let Err(tts_err) = voice.speaker().speak_live("Stopped.") {
+                            eprintln!("[palito-dive] TTS playback error: {tts_err}");
+                        }
+                        #[cfg(not(feature = "mic"))]
+                        let _ = voice.speak_confirmation("Stopped.", |_frame| {});
+                    }
+                    return Err(err.to_string());
+                }
             }
-            if voice.speaker().is_available() {
-                let summary = format!("Finished with {:?}", report.stop_reason);
-                let _ = voice.speak_confirmation(&summary, |_frame| {});
-            }
-            return Ok(());
         }
 
         return run_voice_loop(voice, Arc::clone(&session), island);
@@ -573,9 +645,11 @@ fn run_voice_loop(
                 );
                 if speaker.is_available() {
                     let tts_speaker = speaker.clone();
-                    let summary = format!("Done: {}", transcript.text);
+                    let summary = spoken_confirmation_for_stop_reason(report.stop_reason);
                     std::thread::spawn(move || {
-                        let _ = tts_speaker.speak(&summary, |_frame| {});
+                        if let Err(err) = tts_speaker.speak_live(summary) {
+                            eprintln!("[palito-dive] TTS playback error: {err}");
+                        }
                     });
                 }
             }
@@ -628,8 +702,8 @@ fn run_voice_loop(
                         transcript.text, report.stop_reason, report.steps_executed
                     );
                     if voice.speaker().is_available() {
-                        let summary = format!("Done: {}", transcript.text);
-                        let _ = voice.speak_confirmation(&summary, |_frame| {});
+                        let summary = spoken_confirmation_for_stop_reason(report.stop_reason);
+                        let _ = voice.speak_confirmation(summary, |_frame| {});
                     }
                 }
             }
