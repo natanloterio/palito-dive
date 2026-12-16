@@ -10,14 +10,23 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
+/// Live model download / loading progress displayed inside the Floating Island pill.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadProgress {
+    pub model_name: String,
+    pub percent: f32,
+    pub detail: String,
+}
+
 /// Immutable point-in-time snapshot rendered by the Floating Island pill.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IslandSnapshot {
     pub status: String,
     pub recording_screen: bool,
     pub mic_active: bool,
     pub step_count: usize,
     pub last_action: String,
+    pub download: Option<DownloadProgress>,
 }
 
 impl Default for IslandSnapshot {
@@ -28,6 +37,7 @@ impl Default for IslandSnapshot {
             mic_active: false,
             step_count: 0,
             last_action: String::new(),
+            download: None,
         }
     }
 }
@@ -147,6 +157,34 @@ impl IslandSharedState {
     pub fn set_status(&self, status: impl Into<String>) {
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.status = status.into();
+        }
+    }
+
+    /// Set the active model download/loading progress bar state, clamping `percent` to `[0.0, 100.0]`.
+    pub fn set_download_progress(
+        &self,
+        model_name: impl Into<String>,
+        percent: f32,
+        detail: impl Into<String>,
+    ) {
+        let clamped = if percent.is_finite() {
+            percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.download = Some(DownloadProgress {
+                model_name: model_name.into(),
+                percent: clamped,
+                detail: detail.into(),
+            });
+        }
+    }
+
+    /// Clear the active model download/loading progress bar.
+    pub fn clear_download_progress(&self) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.download = None;
         }
     }
 
@@ -327,9 +365,10 @@ impl eframe::App for FloatingIslandApp {
         let busy = self.state.is_busy();
         let interactive = self.state.has_command_sender();
 
-        // Poll shared state regularly (~30 fps when mic is active so the VU meter
-        // animates smoothly; 10 fps otherwise to avoid unnecessary idle wakeups).
-        let repaint_interval = if snap.mic_active {
+        // Poll shared state regularly (~30 fps when mic is active or a model download
+        // is in progress so the VU meter / progress bar animate smoothly; 10 fps
+        // otherwise to avoid unnecessary idle wakeups).
+        let repaint_interval = if snap.mic_active || snap.download.is_some() {
             Duration::from_millis(33)
         } else {
             Duration::from_millis(100)
@@ -407,40 +446,46 @@ impl eframe::App for FloatingIslandApp {
                                 );
                             });
 
-                        // Compact single-line command input + "Go" button
-                        let can_input = interactive && !busy;
-                        let input_resp = ui.add_enabled(
-                            can_input,
-                            egui::TextEdit::singleline(&mut self.input_text)
-                                .hint_text("Type a command...")
-                                .desired_width(148.0),
-                        );
-                        let enter_pressed = can_input
-                            && input_resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        // Compact single-line command input + "Go" button (hidden while a
+                        // model download progress bar occupies the center of the pill).
+                        if snap.download.is_none() {
+                            let can_input = interactive && !busy;
+                            let input_resp = ui.add_enabled(
+                                can_input,
+                                egui::TextEdit::singleline(&mut self.input_text)
+                                    .hint_text("Type a command...")
+                                    .desired_width(148.0),
+                            );
+                            let enter_pressed = can_input
+                                && input_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                        let go_btn = egui::Button::new(
-                            RichText::new("Go")
-                                .strong()
-                                .size(11.0)
-                                .color(Color32::WHITE),
-                        )
-                        .fill(if can_input && !self.input_text.trim().is_empty() {
-                            Color32::from_rgb(37, 99, 235)
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
-                        })
-                        .rounding(Rounding::same(12.0))
-                        .min_size(Vec2::new(32.0, 26.0));
+                            let go_btn = egui::Button::new(
+                                RichText::new("Go")
+                                    .strong()
+                                    .size(11.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(if can_input && !self.input_text.trim().is_empty() {
+                                Color32::from_rgb(37, 99, 235)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                            })
+                            .rounding(Rounding::same(12.0))
+                            .min_size(Vec2::new(32.0, 26.0));
 
-                        let go_clicked = ui
-                            .add_enabled(can_input && !self.input_text.trim().is_empty(), go_btn)
-                            .clicked();
+                            let go_clicked = ui
+                                .add_enabled(
+                                    can_input && !self.input_text.trim().is_empty(),
+                                    go_btn,
+                                )
+                                .clicked();
 
-                        if (enter_pressed || go_clicked) && !self.input_text.trim().is_empty() {
-                            let cmd = self.input_text.trim().to_string();
-                            if self.state.submit_command(cmd) {
-                                self.input_text.clear();
+                            if (enter_pressed || go_clicked) && !self.input_text.trim().is_empty() {
+                                let cmd = self.input_text.trim().to_string();
+                                if self.state.submit_command(cmd) {
+                                    self.input_text.clear();
+                                }
                             }
                         }
 
@@ -535,24 +580,44 @@ impl eframe::App for FloatingIslandApp {
                                 }
                             }
 
-                            // Live status text in remaining center space
+                            // Inline model download progress bar or live status text in remaining center space
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    let status_text = if snap.step_count > 0 && snap.status != "Ready"
-                                    {
-                                        format!("Step {}: {}", snap.step_count, snap.status)
+                                    if let Some(dl) = &snap.download {
+                                        let progress = (dl.percent / 100.0).clamp(0.0, 1.0);
+                                        let label = format!(
+                                            "⬇ {} {:.0}% {}",
+                                            dl.model_name, dl.percent, dl.detail
+                                        );
+                                        ui.add(
+                                            egui::ProgressBar::new(progress)
+                                                .text(
+                                                    RichText::new(label)
+                                                        .size(10.5)
+                                                        .color(Color32::from_rgb(240, 249, 255)),
+                                                )
+                                                .fill(Color32::from_rgb(14, 165, 233))
+                                                .desired_height(22.0)
+                                                .rounding(Rounding::same(11.0))
+                                                .animate(true),
+                                        );
                                     } else {
-                                        snap.status
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(status_text)
-                                                .size(11.0)
-                                                .color(Color32::from_rgb(203, 213, 225)),
-                                        )
-                                        .truncate(),
-                                    );
+                                        let status_text =
+                                            if snap.step_count > 0 && snap.status != "Ready" {
+                                                format!("Step {}: {}", snap.step_count, snap.status)
+                                            } else {
+                                                snap.status
+                                            };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(status_text)
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(203, 213, 225)),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
                                 },
                             );
                         });

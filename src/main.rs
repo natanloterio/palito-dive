@@ -269,190 +269,19 @@ fn run_interactive_floating_island(
     island.set_recording_screen(false);
     island.set_mic_active(false);
     island.set_busy(false);
-    island.set_status("Ready");
-
-    #[cfg(feature = "mic")]
-    let tts = if voice_enabled && tts_configured {
-        match manager.tts(Target::Role(RoleId::from("tts"))) {
-            Ok(client) => Some(client),
-            Err(err) => {
-                eprintln!("[palito-dive] warning: failed to load TTS role 'tts': {err}");
-                None
-            }
-        }
+    if voice_enabled && cfg!(feature = "mic") {
+        island.set_status("Loading models...");
+        island.set_download_progress("voice", 10.0, "Initializing...");
     } else {
-        None
-    };
-    #[cfg(not(feature = "mic"))]
-    let _ = (&manager, voice_enabled, tts_configured);
+        island.set_status("Ready");
+    }
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     island.attach_command_sender(tx);
 
-    #[cfg(feature = "mic")]
-    let live_mic = if voice_enabled {
-        use palito::audio::{VadConfig, VadDetector, VadEvent};
-        use palito_dive::os::KillSwitchFlag;
-        use palito_dive::voice::start_mic_capture_frames;
-        use std::collections::VecDeque;
-
-        let stt_client = match manager.stt(Target::Role(RoleId::from("stt"))) {
-            Ok(client) => Some(client),
-            Err(err) => {
-                eprintln!("[palito-dive] warning: failed to load STT role 'stt': {err}");
-                None
-            }
-        };
-        let default_vad_cfg = VadConfig::default();
-        let pre_roll_cap = default_vad_cfg.min_speech_frames.saturating_sub(1);
-        let mut vad: Option<VadDetector> = None;
-        let mut calib_rms_sum: f32 = 0.0;
-        let mut calib_frames: usize = 0;
-        const CALIB_TARGET_FRAMES: usize = 25; // ~0.5s at 20 ms/frame
-        const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 6; // 6s safety cap
-        let mut pre_roll: VecDeque<Vec<f32>> = VecDeque::with_capacity(pre_roll_cap);
-        let mut utterance_pcm: Vec<f32> = Vec::new();
-        let mic_cancel = CancelFlag::new();
-        let voice_island = island.clone();
-
-        match start_mic_capture_frames(
-            mic_cancel.clone(),
-            KillSwitchFlag::new(),
-            Some(island.mic_muted_atomic()),
-            Some(island.mic_level_atomic()),
-            move |frame| {
-                // Calibrate adaptive ambient noise floor during the first ~0.5s.
-                if vad.is_none() {
-                    let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
-                    let rms = if frame.is_empty() {
-                        0.0
-                    } else {
-                        (sum_sq / frame.len() as f32).sqrt()
-                    };
-                    calib_rms_sum += rms;
-                    calib_frames += 1;
-                    if calib_frames >= CALIB_TARGET_FRAMES {
-                        let ambient_rms = calib_rms_sum / calib_frames as f32;
-                        let mut cfg = VadConfig::default();
-                        cfg.energy_threshold = (ambient_rms * 2.2).clamp(0.02, 0.04);
-                        cfg.hangover_frames = 20; // ~400 ms pause tolerance between words
-                        println!(
-                            "[palito-dive] mic noise floor calibrated: ambient_rms={ambient_rms:.4}, vad_threshold={:.4}",
-                            cfg.energy_threshold
-                        );
-                        vad = Some(VadDetector::new(cfg));
-                    }
-                    return;
-                }
-
-                let event = vad.as_mut().unwrap().process_frame(&frame);
-                let force_flush = matches!(event, VadEvent::SpeechContinue)
-                    && utterance_pcm.len() >= MAX_UTTERANCE_SAMPLES;
-
-                match if force_flush { VadEvent::SpeechEnd } else { event } {
-                VadEvent::Silence => {
-                    if pre_roll_cap > 0 {
-                        if pre_roll.len() == pre_roll_cap {
-                            pre_roll.pop_front();
-                        }
-                        pre_roll.push_back(frame);
-                    }
-                }
-                VadEvent::SpeechStart => {
-                    println!("[palito-dive] VAD: speech started");
-                    if stt_client.is_some() {
-                        utterance_pcm.clear();
-                        for pre in pre_roll.drain(..) {
-                            utterance_pcm.extend_from_slice(&pre);
-                        }
-                        utterance_pcm.extend_from_slice(&frame);
-                        if !voice_island.is_busy() {
-                            voice_island.set_status("Hearing speech...");
-                        }
-                    } else if !voice_island.is_busy() {
-                        voice_island
-                            .set_status("Voice detected (configure stt role to transcribe)");
-                    }
-                }
-                VadEvent::SpeechContinue => {
-                    if stt_client.is_some() {
-                        utterance_pcm.extend_from_slice(&frame);
-                    }
-                }
-                VadEvent::SpeechEnd => {
-                    if let Some(stt) = &stt_client {
-                        utterance_pcm.extend_from_slice(&frame);
-                        let pcm = std::mem::take(&mut utterance_pcm);
-                        // Ignore sub-0.6s clicks/breaths that trigger Whisper hallucinations.
-                        if pcm.len() < 9_600 {
-                            if !voice_island.is_busy() {
-                                voice_island.set_status("Listening...");
-                            }
-                            return;
-                        }
-                        println!(
-                            "[palito-dive] VAD: speech ended ({:.2}s, {} samples)",
-                            pcm.len() as f32 / 16_000.0,
-                            pcm.len()
-                        );
-                        if !voice_island.is_busy() {
-                            voice_island.set_status("Transcribing...");
-                        }
-                        match stt.transcribe(&pcm, CancelFlag::new()) {
-                            Ok(transcript) => {
-                                let text = transcript.text.trim().to_string();
-                                let alnum_len =
-                                    text.chars().filter(|c| c.is_alphanumeric()).count();
-                                println!("[palito-dive] voice transcript: '{text}'");
-                                if alnum_len >= 3 {
-                                    voice_island.submit_command(text);
-                                } else if !voice_island.is_busy() {
-                                    voice_island.set_status("Listening...");
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("[palito-dive] STT transcription error: {err}");
-                                if !voice_island.is_busy() {
-                                    voice_island.set_status("Listening...");
-                                }
-                            }
-                        }
-                    } else if !voice_island.is_busy() {
-                        voice_island
-                            .set_status("Voice detected (configure stt role to transcribe)");
-                    }
-                }
-            }
-            },
-        ) {
-            Ok(handle) => {
-                if !mic_muted {
-                    island.set_mic_active(true);
-                    island.set_status("Listening...");
-                } else {
-                    island.set_status("Ready (Mic muted)");
-                }
-                println!(
-                    "[palito-dive] listening on microphone '{}' ({} Hz, {} ch -> 16 kHz mono)...",
-                    handle.device_name(),
-                    handle.input_sample_rate(),
-                    handle.input_channels()
-                );
-                Some((mic_cancel, handle))
-            }
-            Err(err) => {
-                eprintln!("[palito-dive] warning: failed to start live microphone: {err}");
-                island.set_status("Mic unavailable");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     #[cfg(not(feature = "mic"))]
     {
-        let _ = &manager;
+        let _ = tts_configured;
         if voice_enabled {
             eprintln!(
                 "[palito-dive] warning: --voice in Floating Island mode requires `--features mic` (or `--features live`)."
@@ -460,12 +289,210 @@ fn run_interactive_floating_island(
         }
     }
 
+    #[cfg(feature = "mic")]
+    let mic_cancel = CancelFlag::new();
+    #[cfg(feature = "mic")]
+    let worker_mic_cancel = mic_cancel.clone();
+
     let worker_island = island.clone();
     let worker = std::thread::Builder::new()
         .name("palito-dive-interactive".to_string())
         .spawn(move || {
             #[cfg(feature = "mic")]
+            let tts = if voice_enabled && tts_configured {
+                worker_island.set_status("Loading models...");
+                worker_island.set_download_progress("tts", 25.0, "Loading TTS...");
+                match manager.tts(Target::Role(RoleId::from("tts"))) {
+                    Ok(client) => Some(client),
+                    Err(err) => {
+                        eprintln!("[palito-dive] warning: failed to load TTS role 'tts': {err}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            #[cfg(feature = "mic")]
+            let live_mic = if voice_enabled {
+                use palito::audio::{VadConfig, VadDetector, VadEvent};
+                use palito_dive::os::KillSwitchFlag;
+                use palito_dive::voice::start_mic_capture_frames;
+                use std::collections::VecDeque;
+
+                worker_island.set_status("Loading models...");
+                worker_island.set_download_progress("stt", 65.0, "Loading STT...");
+                let stt_client = match manager.stt(Target::Role(RoleId::from("stt"))) {
+                    Ok(client) => Some(client),
+                    Err(err) => {
+                        eprintln!("[palito-dive] warning: failed to load STT role 'stt': {err}");
+                        None
+                    }
+                };
+                let default_vad_cfg = VadConfig::default();
+                let pre_roll_cap = default_vad_cfg.min_speech_frames.saturating_sub(1);
+                let mut vad: Option<VadDetector> = None;
+                let mut calib_rms_sum: f32 = 0.0;
+                let mut calib_frames: usize = 0;
+                const CALIB_TARGET_FRAMES: usize = 25; // ~0.5s at 20 ms/frame
+                const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 6; // 6s safety cap
+                let mut pre_roll: VecDeque<Vec<f32>> = VecDeque::with_capacity(pre_roll_cap);
+                let mut utterance_pcm: Vec<f32> = Vec::new();
+                let voice_island = worker_island.clone();
+
+                let mic_result = start_mic_capture_frames(
+                    worker_mic_cancel.clone(),
+                    KillSwitchFlag::new(),
+                    Some(worker_island.mic_muted_atomic()),
+                    Some(worker_island.mic_level_atomic()),
+                    move |frame| {
+                        // Calibrate adaptive ambient noise floor during the first ~0.5s.
+                        if vad.is_none() {
+                            let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
+                            let rms = if frame.is_empty() {
+                                0.0
+                            } else {
+                                (sum_sq / frame.len() as f32).sqrt()
+                            };
+                            calib_rms_sum += rms;
+                            calib_frames += 1;
+                            if calib_frames >= CALIB_TARGET_FRAMES {
+                                let ambient_rms = calib_rms_sum / calib_frames as f32;
+                                let mut cfg = VadConfig::default();
+                                cfg.energy_threshold = (ambient_rms * 2.2).clamp(0.02, 0.04);
+                                cfg.hangover_frames = 20; // ~400 ms pause tolerance between words
+                                println!(
+                                    "[palito-dive] mic noise floor calibrated: ambient_rms={ambient_rms:.4}, vad_threshold={:.4}",
+                                    cfg.energy_threshold
+                                );
+                                vad = Some(VadDetector::new(cfg));
+                            }
+                            return;
+                        }
+
+                        let event = vad.as_mut().unwrap().process_frame(&frame);
+                        let force_flush = matches!(event, VadEvent::SpeechContinue)
+                            && utterance_pcm.len() >= MAX_UTTERANCE_SAMPLES;
+
+                        match if force_flush {
+                            VadEvent::SpeechEnd
+                        } else {
+                            event
+                        } {
+                            VadEvent::Silence => {
+                                if pre_roll_cap > 0 {
+                                    if pre_roll.len() == pre_roll_cap {
+                                        pre_roll.pop_front();
+                                    }
+                                    pre_roll.push_back(frame);
+                                }
+                            }
+                            VadEvent::SpeechStart => {
+                                println!("[palito-dive] VAD: speech started");
+                                if stt_client.is_some() {
+                                    utterance_pcm.clear();
+                                    for pre in pre_roll.drain(..) {
+                                        utterance_pcm.extend_from_slice(&pre);
+                                    }
+                                    utterance_pcm.extend_from_slice(&frame);
+                                    if !voice_island.is_busy() {
+                                        voice_island.set_status("Hearing speech...");
+                                    }
+                                } else if !voice_island.is_busy() {
+                                    voice_island.set_status(
+                                        "Voice detected (configure stt role to transcribe)",
+                                    );
+                                }
+                            }
+                            VadEvent::SpeechContinue => {
+                                if stt_client.is_some() {
+                                    utterance_pcm.extend_from_slice(&frame);
+                                }
+                            }
+                            VadEvent::SpeechEnd => {
+                                if let Some(stt) = &stt_client {
+                                    utterance_pcm.extend_from_slice(&frame);
+                                    let pcm = std::mem::take(&mut utterance_pcm);
+                                    // Ignore sub-0.6s clicks/breaths that trigger Whisper hallucinations.
+                                    if pcm.len() < 9_600 {
+                                        if !voice_island.is_busy() {
+                                            voice_island.set_status("Listening...");
+                                        }
+                                        return;
+                                    }
+                                    println!(
+                                        "[palito-dive] VAD: speech ended ({:.2}s, {} samples)",
+                                        pcm.len() as f32 / 16_000.0,
+                                        pcm.len()
+                                    );
+                                    if !voice_island.is_busy() {
+                                        voice_island.set_status("Transcribing...");
+                                    }
+                                    match stt.transcribe(&pcm, CancelFlag::new()) {
+                                        Ok(transcript) => {
+                                            let text = transcript.text.trim().to_string();
+                                            let alnum_len = text
+                                                .chars()
+                                                .filter(|c| c.is_alphanumeric())
+                                                .count();
+                                            println!("[palito-dive] voice transcript: '{text}'");
+                                            if alnum_len >= 3 {
+                                                voice_island.submit_command(text);
+                                            } else if !voice_island.is_busy() {
+                                                voice_island.set_status("Listening...");
+                                            }
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[palito-dive] STT transcription error: {err}"
+                                            );
+                                            if !voice_island.is_busy() {
+                                                voice_island.set_status("Listening...");
+                                            }
+                                        }
+                                    }
+                                } else if !voice_island.is_busy() {
+                                    voice_island.set_status(
+                                        "Voice detected (configure stt role to transcribe)",
+                                    );
+                                }
+                            }
+                        }
+                    },
+                );
+
+                worker_island.clear_download_progress();
+                match mic_result {
+                    Ok(handle) => {
+                        if !worker_island.is_mic_muted() {
+                            worker_island.set_mic_active(true);
+                            worker_island.set_status("Listening...");
+                        } else {
+                            worker_island.set_status("Ready (Mic muted)");
+                        }
+                        println!(
+                            "[palito-dive] listening on microphone '{}' ({} Hz, {} ch -> 16 kHz mono)...",
+                            handle.device_name(),
+                            handle.input_sample_rate(),
+                            handle.input_channels()
+                        );
+                        Some(handle)
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[palito-dive] warning: failed to start live microphone: {err}"
+                        );
+                        worker_island.set_status("Mic unavailable");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            #[cfg(feature = "mic")]
             let mut active_tts_cancel: Option<CancelFlag> = None;
+            let mut planner_loaded = false;
 
             while let Ok(cmd) = rx.recv() {
                 #[cfg(feature = "mic")]
@@ -477,6 +504,16 @@ fn run_interactive_floating_island(
                 worker_island.set_busy(true);
                 worker_island.set_recording_screen(true);
                 worker_island.set_step(0, "");
+
+                if !planner_loaded {
+                    worker_island.set_status("Loading models...");
+                    worker_island.set_download_progress("planner", 50.0, "Loading model...");
+                    if manager.llm(Target::Role(RoleId::from("planner"))).is_ok() {
+                        planner_loaded = true;
+                    }
+                    worker_island.clear_download_progress();
+                }
+
                 worker_island.set_status("Running...");
 
                 let spoken = match session.run_instruction_with_cancel(&cmd, cancel) {
@@ -530,8 +567,14 @@ fn run_interactive_floating_island(
             }
 
             #[cfg(feature = "mic")]
-            if let Some(prev_tts) = active_tts_cancel.take() {
-                prev_tts.cancel();
+            {
+                if let Some(prev_tts) = active_tts_cancel.take() {
+                    prev_tts.cancel();
+                }
+                if let Some(handle) = live_mic {
+                    worker_mic_cancel.cancel();
+                    let _ = handle.stop();
+                }
             }
         })?;
 
@@ -541,10 +584,7 @@ fn run_interactive_floating_island(
     let ui_res = palito_dive::ui::run_floating_island_window(island.clone());
 
     #[cfg(feature = "mic")]
-    if let Some((mic_cancel, handle)) = live_mic {
-        mic_cancel.cancel();
-        let _ = handle.stop();
-    }
+    mic_cancel.cancel();
 
     // Close the command channel so the worker thread exits cleanly once idle.
     island.clear_command_sender();

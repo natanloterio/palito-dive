@@ -1,6 +1,6 @@
 use palito::manager::CancelFlag;
 use palito_dive::os::KillSwitchFlag;
-use palito_dive::ui::IslandSharedState;
+use palito_dive::ui::{DownloadProgress, IslandSharedState};
 
 #[test]
 fn island_status_and_step_updates_are_reflected_in_snapshot() {
@@ -157,4 +157,52 @@ fn island_mic_level_clamps_to_unit_interval_and_resets_on_mute() {
     let atomic = state.mic_level_atomic();
     atomic.store(0.65f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
     assert!((state.mic_level() - 0.65).abs() < 1e-6);
+}
+
+#[test]
+fn island_download_progress_clamps_percent_and_clears_cleanly() {
+    let state = IslandSharedState::new(CancelFlag::new());
+    assert_eq!(state.snapshot().download, None);
+
+    state.set_download_progress("whisper-base", 42.5, "120 MB / 280 MB");
+    assert_eq!(
+        state.snapshot().download,
+        Some(DownloadProgress {
+            model_name: "whisper-base".to_string(),
+            percent: 42.5,
+            detail: "120 MB / 280 MB".to_string(),
+        })
+    );
+
+    // Clamps below 0.0 and above 100.0.
+    state.set_download_progress("planner", -15.0, "starting");
+    assert_eq!(
+        state.snapshot().download,
+        Some(DownloadProgress {
+            model_name: "planner".to_string(),
+            percent: 0.0,
+            detail: "starting".to_string(),
+        })
+    );
+
+    state.set_download_progress("planner", 142.0, "done");
+    assert_eq!(
+        state.snapshot().download,
+        Some(DownloadProgress {
+            model_name: "planner".to_string(),
+            percent: 100.0,
+            detail: "done".to_string(),
+        })
+    );
+
+    // Non-finite values sanitize to 0.0.
+    state.set_download_progress("stt", f32::NAN, "loading");
+    assert_eq!(state.snapshot().download.unwrap().percent, 0.0);
+
+    state.set_download_progress("stt", f32::INFINITY, "loading");
+    assert_eq!(state.snapshot().download.unwrap().percent, 0.0);
+
+    // Clearing resets download state to None.
+    state.clear_download_progress();
+    assert_eq!(state.snapshot().download, None);
 }
