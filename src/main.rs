@@ -273,9 +273,13 @@ fn run_interactive_floating_island(
         use std::collections::VecDeque;
 
         let stt_client = manager.stt(Target::Role(RoleId::from("stt"))).ok();
-        let vad_cfg = VadConfig::default();
-        let pre_roll_cap = vad_cfg.min_speech_frames.saturating_sub(1);
-        let mut vad = VadDetector::new(vad_cfg);
+        let default_vad_cfg = VadConfig::default();
+        let pre_roll_cap = default_vad_cfg.min_speech_frames.saturating_sub(1);
+        let mut vad: Option<VadDetector> = None;
+        let mut calib_rms_sum: f32 = 0.0;
+        let mut calib_frames: usize = 0;
+        const CALIB_TARGET_FRAMES: usize = 25; // ~0.5s at 20 ms/frame
+        const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 6; // 6s safety cap
         let mut pre_roll: VecDeque<Vec<f32>> = VecDeque::with_capacity(pre_roll_cap);
         let mut utterance_pcm: Vec<f32> = Vec::new();
         let mic_cancel = CancelFlag::new();
@@ -286,7 +290,35 @@ fn run_interactive_floating_island(
             KillSwitchFlag::new(),
             Some(island.mic_muted_atomic()),
             Some(island.mic_level_atomic()),
-            move |frame| match vad.process_frame(&frame) {
+            move |frame| {
+                // Calibrate adaptive ambient noise floor during the first ~0.5s.
+                if vad.is_none() {
+                    let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
+                    let rms = if frame.is_empty() {
+                        0.0
+                    } else {
+                        (sum_sq / frame.len() as f32).sqrt()
+                    };
+                    calib_rms_sum += rms;
+                    calib_frames += 1;
+                    if calib_frames >= CALIB_TARGET_FRAMES {
+                        let ambient_rms = calib_rms_sum / calib_frames as f32;
+                        let mut cfg = VadConfig::default();
+                        cfg.energy_threshold = (ambient_rms * 2.2).max(0.02);
+                        println!(
+                            "[palito-dive] mic noise floor calibrated: ambient_rms={ambient_rms:.4}, vad_threshold={:.4}",
+                            cfg.energy_threshold
+                        );
+                        vad = Some(VadDetector::new(cfg));
+                    }
+                    return;
+                }
+
+                let event = vad.as_mut().unwrap().process_frame(&frame);
+                let force_flush = matches!(event, VadEvent::SpeechContinue)
+                    && utterance_pcm.len() >= MAX_UTTERANCE_SAMPLES;
+
+                match if force_flush { VadEvent::SpeechEnd } else { event } {
                 VadEvent::Silence => {
                     if pre_roll_cap > 0 {
                         if pre_roll.len() == pre_roll_cap {
@@ -296,6 +328,7 @@ fn run_interactive_floating_island(
                     }
                 }
                 VadEvent::SpeechStart => {
+                    println!("[palito-dive] VAD: speech started");
                     if stt_client.is_some() {
                         utterance_pcm.clear();
                         for pre in pre_roll.drain(..) {
@@ -319,14 +352,19 @@ fn run_interactive_floating_island(
                     if let Some(stt) = &stt_client {
                         utterance_pcm.extend_from_slice(&frame);
                         let pcm = std::mem::take(&mut utterance_pcm);
+                        println!(
+                            "[palito-dive] VAD: speech ended ({:.2}s, {} samples)",
+                            pcm.len() as f32 / 16_000.0,
+                            pcm.len()
+                        );
                         if !voice_island.is_busy() {
                             voice_island.set_status("Transcribing...");
                         }
                         match stt.transcribe(&pcm, CancelFlag::new()) {
                             Ok(transcript) => {
                                 let text = transcript.text.trim().to_string();
+                                println!("[palito-dive] voice transcript: '{text}'");
                                 if !text.is_empty() {
-                                    println!("[palito-dive] voice transcript: '{text}'");
                                     voice_island.submit_command(text);
                                 } else if !voice_island.is_busy() {
                                     voice_island.set_status("Listening...");
@@ -344,6 +382,7 @@ fn run_interactive_floating_island(
                             .set_status("Voice detected (configure stt role to transcribe)");
                     }
                 }
+            }
             },
         ) {
             Ok(handle) => {
