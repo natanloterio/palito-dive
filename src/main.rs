@@ -1,6 +1,7 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use palito::manager::{HardwareProbe, Manifest, ModelManager, ResolvedManifest, RoleId, Target};
 use palito_dive::agent::{DiveSession, DiveSessionConfig, UnifiedSingleModelAgent};
+use palito_dive::doctor::run_doctor;
 use palito_dive::os::wayland::{WaylandAdapter, WaylandSessionConfig};
 use palito_dive::os::{OsAdapter, PlatformAdapterFactory};
 use palito_dive::voice::{VoiceConfig, VoiceController, VoiceTurnEvent};
@@ -17,6 +18,9 @@ use std::sync::Arc;
     about = "Local text- and voice-driven desktop automation agent powered by Palito"
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
     /// Path to a palito.toml model manifest (uses embedded default if omitted).
     #[arg(long, value_name = "PATH")]
     manifest: Option<PathBuf>,
@@ -50,8 +54,34 @@ struct Cli {
     live_demo_dry_run: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run environment, GPU/VRAM, audio, and model cache diagnostics.
+    Doctor {
+        /// Path to a palito.toml model manifest (uses embedded default if omitted).
+        #[arg(long, value_name = "PATH")]
+        manifest: Option<PathBuf>,
+
+        /// Explicit hardware profile name to resolve from the manifest.
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(Commands::Doctor { manifest, profile }) = cli.command {
+        let manifest_path = manifest.or(cli.manifest);
+        let profile_name = profile.or(cli.profile);
+        let report = run_doctor(manifest_path.as_deref(), profile_name.as_deref());
+        print!("{}", report.format_checklist());
+        return if report.has_failures() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
