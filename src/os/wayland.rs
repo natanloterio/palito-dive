@@ -17,7 +17,8 @@ use crate::os::{
 #[cfg(feature = "wayland")]
 use crate::os::{NormalizedCoord, OverlayTarget, map_normalized_to_region};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::time::{Duration, Instant};
 
 /// Normalized `xdg-desktop-portal` response status (mirrors `org.freedesktop.portal.Request::Response`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,12 +180,132 @@ impl WaylandInputTracker {
     }
 }
 
+/// Pixel formats supported by the Wayland PipeWire ScreenCast stream receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeWirePixelFormat {
+    Bgrx,
+    Bgra,
+    Rgbx,
+    Rgba,
+}
+
+/// Convert a raw PipeWire video buffer (with arbitrary row `stride`) into tightly packed RGBA8 bytes.
+pub fn convert_pipewire_buffer_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    format: PipeWirePixelFormat,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.checked_mul(4)?;
+    if stride < row_bytes {
+        return None;
+    }
+    let required_bytes = h
+        .checked_sub(1)?
+        .checked_mul(stride)?
+        .checked_add(row_bytes)?;
+    if src.len() < required_bytes {
+        return None;
+    }
+
+    let mut rgba = vec![0u8; row_bytes.checked_mul(h)?];
+    for y in 0..h {
+        let src_row = &src[y * stride..y * stride + row_bytes];
+        let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+        match format {
+            PipeWirePixelFormat::Rgba => {
+                dst_row.copy_from_slice(src_row);
+            }
+            PipeWirePixelFormat::Rgbx => {
+                for (dst_px, src_px) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    dst_px[0] = src_px[0];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[2];
+                    dst_px[3] = 255;
+                }
+            }
+            PipeWirePixelFormat::Bgra => {
+                for (dst_px, src_px) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = src_px[3];
+                }
+            }
+            PipeWirePixelFormat::Bgrx => {
+                for (dst_px, src_px) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = 255;
+                }
+            }
+        }
+    }
+    Some(rgba)
+}
+
+/// Shared latest-frame buffer + condvar notified by the PipeWire stream thread.
+struct PipeWireFrameSlot {
+    latest_frame: Mutex<Option<CapturedFrame>>,
+    frame_ready: Condvar,
+}
+
+impl PipeWireFrameSlot {
+    #[cfg_attr(not(all(feature = "wayland", target_os = "linux")), allow(dead_code))]
+    fn new() -> Self {
+        Self {
+            latest_frame: Mutex::new(None),
+            frame_ready: Condvar::new(),
+        }
+    }
+
+    fn push_pipewire_frame(&self, frame: CapturedFrame) {
+        let mut guard = self
+            .latest_frame
+            .lock()
+            .expect("wayland latest_frame lock poisoned");
+        *guard = Some(frame);
+        self.frame_ready.notify_all();
+    }
+
+    fn wait_for_frame(&self, timeout: Duration) -> Option<CapturedFrame> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .latest_frame
+            .lock()
+            .expect("wayland latest_frame lock poisoned");
+        while guard.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (new_guard, wait_res) = self
+                .frame_ready
+                .wait_timeout(guard, remaining)
+                .expect("wayland latest_frame lock poisoned");
+            guard = new_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        guard.clone()
+    }
+}
+
 /// Linux Wayland `OsAdapter` using `xdg-desktop-portal` (`ScreenCast` + `RemoteDesktop`),
 /// PipeWire frame capture, `libei` (`reis`) input injection, and a Floating Island Kill Switch.
 pub struct WaylandAdapter {
     config: WaylandSessionConfig,
-    region: Mutex<RegionRect>,
-    latest_frame: Arc<Mutex<Option<CapturedFrame>>>,
+    region: Arc<Mutex<RegionRect>>,
+    frame_slot: Arc<PipeWireFrameSlot>,
     input_tracker: Mutex<WaylandInputTracker>,
     kill_switch: KillSwitchFlag,
     island: FloatingIslandHandle,
@@ -192,6 +313,26 @@ pub struct WaylandAdapter {
     _eis_fd: Option<std::os::fd::OwnedFd>,
     #[cfg(all(feature = "wayland", target_os = "linux"))]
     _pw_node_id: Option<u32>,
+    #[cfg(all(feature = "wayland", target_os = "linux"))]
+    pw_terminate_tx: Option<pipewire::channel::Sender<()>>,
+    #[cfg(all(feature = "wayland", target_os = "linux"))]
+    pw_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for WaylandAdapter {
+    fn drop(&mut self) {
+        #[cfg(all(feature = "wayland", target_os = "linux"))]
+        {
+            if let Some(tx) = self.pw_terminate_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Ok(mut guard) = self.pw_thread.lock() {
+                if let Some(handle) = guard.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
 }
 
 impl WaylandAdapter {
@@ -275,10 +416,31 @@ impl WaylandAdapter {
         let (w, h) = first_stream.size().unwrap_or((1920, 1080));
         let (ox, oy) = first_stream.position().unwrap_or((0, 0));
 
+        let pw_fd = screencast
+            .open_pipe_wire_remote(&session)
+            .await
+            .map_err(|e| map_ashpd_error(e, "Screencast::open_pipe_wire_remote"))?;
+
         let eis_fd = remote_desktop
             .connect_to_eis(&session)
             .await
             .map_err(|e| map_ashpd_error(e, "RemoteDesktop::connect_to_eis"))?;
+
+        let region = Arc::new(Mutex::new(RegionRect {
+            x: ox as f64,
+            y: oy as f64,
+            width: w as f64,
+            height: h as f64,
+            scale: 1.0,
+        }));
+        let frame_slot = Arc::new(PipeWireFrameSlot::new());
+
+        let (pw_terminate_tx, pw_thread) = spawn_pipewire_capture_thread(
+            pw_fd,
+            pw_node_id,
+            Arc::clone(&region),
+            Arc::clone(&frame_slot),
+        )?;
 
         let kill_switch = KillSwitchFlag::new();
         let island = FloatingIslandHandle::new(kill_switch.clone(), config.island_title.clone());
@@ -288,19 +450,15 @@ impl WaylandAdapter {
 
         Ok(Self {
             config,
-            region: Mutex::new(RegionRect {
-                x: ox as f64,
-                y: oy as f64,
-                width: w as f64,
-                height: h as f64,
-                scale: 1.0,
-            }),
-            latest_frame: Arc::new(Mutex::new(None)),
+            region,
+            frame_slot,
             input_tracker: Mutex::new(WaylandInputTracker::default()),
             kill_switch,
             island,
             _eis_fd: Some(eis_fd),
             _pw_node_id: Some(pw_node_id),
+            pw_terminate_tx: Some(pw_terminate_tx),
+            pw_thread: Mutex::new(Some(pw_thread)),
         })
     }
 
@@ -315,10 +473,330 @@ impl WaylandAdapter {
     /// Push a captured frame into the adapter's latest-frame buffer (used by the PipeWire
     /// receiver callback and integration tests).
     pub fn push_frame(&self, frame: CapturedFrame) {
-        *self
-            .latest_frame
-            .lock()
-            .expect("wayland latest_frame lock poisoned") = Some(frame);
+        self.frame_slot.push_pipewire_frame(frame);
+    }
+}
+
+#[cfg(all(feature = "wayland", target_os = "linux"))]
+fn map_spa_video_format(format: pipewire::spa::param::video::VideoFormat) -> Option<PipeWirePixelFormat> {
+    use pipewire::spa::param::video::VideoFormat;
+    match format {
+        VideoFormat::BGRx => Some(PipeWirePixelFormat::Bgrx),
+        VideoFormat::BGRA => Some(PipeWirePixelFormat::Bgra),
+        VideoFormat::RGBx => Some(PipeWirePixelFormat::Rgbx),
+        VideoFormat::RGBA => Some(PipeWirePixelFormat::Rgba),
+        _ => None,
+    }
+}
+
+#[cfg(all(feature = "wayland", target_os = "linux"))]
+fn spawn_pipewire_capture_thread(
+    pw_fd: std::os::fd::OwnedFd,
+    node_id: u32,
+    region: Arc<Mutex<RegionRect>>,
+    frame_slot: Arc<PipeWireFrameSlot>,
+) -> OsResult<(pipewire::channel::Sender<()>, std::thread::JoinHandle<()>)> {
+    use pipewire as pw;
+    use pw::spa;
+    use spa::buffer::{ChunkFlags, DataType};
+    use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
+    use spa::param::format_utils;
+    use spa::param::video::{VideoFormat, VideoInfoRaw};
+    use spa::param::ParamType;
+    use spa::pod::serialize::PodSerializer;
+    use spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
+    use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle, SpaTypes};
+
+    struct StreamUserData {
+        format: VideoInfoRaw,
+        negotiated_format: Option<PipeWirePixelFormat>,
+        width: u32,
+        height: u32,
+        sequence: u64,
+        region: Arc<Mutex<RegionRect>>,
+        frame_slot: Arc<PipeWireFrameSlot>,
+    }
+
+    let (pw_tx, pw_rx) = pw::channel::channel::<()>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+    let handle = std::thread::Builder::new()
+        .name("palito-dive-pipewire".to_string())
+        .spawn(move || {
+            pw::init();
+
+            let mainloop = match pw::main_loop::MainLoop::new(None) {
+                Ok(ml) => ml,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("PipeWire MainLoop::new failed: {err}")));
+                    return;
+                }
+            };
+
+            let _terminate_receiver = pw_rx.attach(mainloop.loop_(), {
+                let mainloop = mainloop.clone();
+                move |()| mainloop.quit()
+            });
+
+            let context = match pw::context::Context::new(&mainloop) {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("PipeWire Context::new failed: {err}")));
+                    return;
+                }
+            };
+
+            let core = match context.connect_fd(pw_fd, None) {
+                Ok(core) => core,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("PipeWire Context::connect_fd failed: {err}")));
+                    return;
+                }
+            };
+
+            let props = pw::properties::properties! {
+                *pw::keys::MEDIA_TYPE => "Video",
+                *pw::keys::MEDIA_CATEGORY => "Capture",
+                *pw::keys::MEDIA_ROLE => "Screen",
+            };
+
+            let stream = match pw::stream::Stream::new(&core, "palito-dive-screencast", props) {
+                Ok(stream) => stream,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("PipeWire Stream::new failed: {err}")));
+                    return;
+                }
+            };
+
+            let user_data = StreamUserData {
+                format: VideoInfoRaw::new(),
+                negotiated_format: None,
+                width: 0,
+                height: 0,
+                sequence: 0,
+                region,
+                frame_slot,
+            };
+
+            let _listener = match stream
+                .add_local_listener_with_user_data(user_data)
+                .param_changed(|_, user_data, id, param| {
+                    let Some(param) = param else {
+                        return;
+                    };
+                    if id != ParamType::Format.as_raw() {
+                        return;
+                    }
+                    let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
+                        return;
+                    };
+                    if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
+                        return;
+                    }
+                    if user_data.format.parse(param).is_err() {
+                        return;
+                    }
+                    let size = user_data.format.size();
+                    user_data.width = size.width;
+                    user_data.height = size.height;
+                    user_data.negotiated_format = map_spa_video_format(user_data.format.format());
+                })
+                .process(|stream, user_data| {
+                    let Some(mut buffer) = stream.dequeue_buffer() else {
+                        return;
+                    };
+                    let Some(pixel_format) = user_data.negotiated_format else {
+                        return;
+                    };
+                    if user_data.width == 0 || user_data.height == 0 {
+                        return;
+                    }
+
+                    let datas = buffer.datas_mut();
+                    if datas.is_empty() {
+                        return;
+                    }
+                    let data = &mut datas[0];
+                    if !matches!(data.type_(), DataType::MemFd | DataType::MemPtr) {
+                        return;
+                    }
+
+                    let (offset, size, chunk_stride) = {
+                        let chunk = data.chunk();
+                        if chunk.flags().contains(ChunkFlags::CORRUPTED) || chunk.size() == 0 {
+                            return;
+                        }
+                        (chunk.offset() as usize, chunk.size() as usize, chunk.stride())
+                    };
+
+                    let Some(raw_slice) = data.data() else {
+                        return;
+                    };
+                    let Some(end) = offset.checked_add(size) else {
+                        return;
+                    };
+                    if end > raw_slice.len() {
+                        return;
+                    }
+                    let payload = &raw_slice[offset..end];
+
+                    let Some(row_bytes) = (user_data.width as usize).checked_mul(4) else {
+                        return;
+                    };
+                    let stride = if chunk_stride > 0 {
+                        chunk_stride as usize
+                    } else {
+                        row_bytes
+                    };
+
+                    if let Some(rgba) = convert_pipewire_buffer_to_rgba(
+                        payload,
+                        user_data.width,
+                        user_data.height,
+                        stride,
+                        pixel_format,
+                    ) {
+                        user_data.sequence = user_data.sequence.wrapping_add(1);
+                        let region = *user_data
+                            .region
+                            .lock()
+                            .expect("wayland region lock poisoned");
+                        user_data.frame_slot.push_pipewire_frame(CapturedFrame {
+                            width: user_data.width,
+                            height: user_data.height,
+                            rgba,
+                            region,
+                            sequence: user_data.sequence,
+                        });
+                    }
+                })
+                .register()
+            {
+                Ok(listener) => listener,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!(
+                        "PipeWire Stream listener registration failed: {err}"
+                    )));
+                    return;
+                }
+            };
+
+            let format_obj = Object {
+                type_: SpaTypes::ObjectParamFormat.as_raw(),
+                id: ParamType::EnumFormat.as_raw(),
+                properties: vec![
+                    Property {
+                        key: FormatProperties::MediaType.as_raw(),
+                        flags: PropertyFlags::empty(),
+                        value: Value::Id(Id(MediaType::Video.as_raw())),
+                    },
+                    Property {
+                        key: FormatProperties::MediaSubtype.as_raw(),
+                        flags: PropertyFlags::empty(),
+                        value: Value::Id(Id(MediaSubtype::Raw.as_raw())),
+                    },
+                    Property {
+                        key: FormatProperties::VideoFormat.as_raw(),
+                        flags: PropertyFlags::empty(),
+                        value: Value::Choice(ChoiceValue::Id(Choice(
+                            ChoiceFlags::empty(),
+                            ChoiceEnum::Enum {
+                                default: Id(VideoFormat::BGRx.as_raw()),
+                                alternatives: vec![
+                                    Id(VideoFormat::BGRx.as_raw()),
+                                    Id(VideoFormat::BGRA.as_raw()),
+                                    Id(VideoFormat::RGBx.as_raw()),
+                                    Id(VideoFormat::RGBA.as_raw()),
+                                ],
+                            },
+                        ))),
+                    },
+                    Property {
+                        key: FormatProperties::VideoSize.as_raw(),
+                        flags: PropertyFlags::empty(),
+                        value: Value::Choice(ChoiceValue::Rectangle(Choice(
+                            ChoiceFlags::empty(),
+                            ChoiceEnum::Range {
+                                default: Rectangle {
+                                    width: 1920,
+                                    height: 1080,
+                                },
+                                min: Rectangle {
+                                    width: 1,
+                                    height: 1,
+                                },
+                                max: Rectangle {
+                                    width: 8192,
+                                    height: 8192,
+                                },
+                            },
+                        ))),
+                    },
+                    Property {
+                        key: FormatProperties::VideoFramerate.as_raw(),
+                        flags: PropertyFlags::empty(),
+                        value: Value::Choice(ChoiceValue::Fraction(Choice(
+                            ChoiceFlags::empty(),
+                            ChoiceEnum::Range {
+                                default: Fraction { num: 30, denom: 1 },
+                                min: Fraction { num: 0, denom: 1 },
+                                max: Fraction { num: 144, denom: 1 },
+                            },
+                        ))),
+                    },
+                ],
+            };
+
+            let pod_bytes = match PodSerializer::serialize(
+                std::io::Cursor::new(Vec::new()),
+                &Value::Object(format_obj),
+            ) {
+                Ok((cursor, _)) => cursor.into_inner(),
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!(
+                        "PipeWire EnumFormat pod serialization failed: {err:?}"
+                    )));
+                    return;
+                }
+            };
+
+            let Some(pod) = Pod::from_bytes(&pod_bytes) else {
+                let _ = ready_tx.send(Err(
+                    "PipeWire EnumFormat pod deserialization returned None".into(),
+                ));
+                return;
+            };
+            let mut params = [pod];
+
+            if let Err(err) = stream.connect(
+                Direction::Input,
+                Some(node_id),
+                pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+                &mut params,
+            ) {
+                let _ = ready_tx.send(Err(format!("PipeWire Stream::connect failed: {err}")));
+                return;
+            }
+
+            let _ = ready_tx.send(Ok(()));
+            mainloop.run();
+        })
+        .map_err(|err| {
+            OsError::Unavailable(format!("failed to spawn PipeWire capture thread: {err}"))
+        })?;
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok((pw_tx, handle)),
+        Ok(Err(msg)) => {
+            let _ = handle.join();
+            Err(OsError::Unavailable(msg))
+        }
+        Err(_) => {
+            let _ = handle.join();
+            Err(OsError::Unavailable(
+                "PipeWire capture thread terminated before initialization completed".into(),
+            ))
+        }
     }
 }
 
@@ -337,10 +815,8 @@ fn map_ashpd_error(err: ashpd::Error, context: &str) -> OsError {
 
 impl OsAdapter for WaylandAdapter {
     fn capture_frame(&self) -> OsResult<CapturedFrame> {
-        self.latest_frame
-            .lock()
-            .expect("wayland latest_frame lock poisoned")
-            .clone()
+        self.frame_slot
+            .wait_for_frame(Duration::from_secs(3))
             .ok_or_else(|| {
                 OsError::CaptureFailed("no PipeWire frame received from ScreenCast stream yet".into())
             })
@@ -583,5 +1059,91 @@ impl OverlayRenderer for LayerShellOverlay {
 
     fn is_degraded(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_bgrx_and_bgra_with_padded_stride() {
+        // 2x2 image, stride = 12 bytes (8 bytes pixels + 4 bytes padding per row)
+        let src = vec![
+            // Row 0: px(0,0) BGRx=(10,20,30,0), px(1,0) BGRx=(40,50,60,0), pad(4)
+            10, 20, 30, 0, 40, 50, 60, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+            // Row 1: px(0,1) BGRx=(70,80,90,128), px(1,1) BGRx=(100,110,120,200), pad(4)
+            70, 80, 90, 128, 100, 110, 120, 200, 0xAA, 0xBB, 0xCC, 0xDD,
+        ];
+
+        let rgba_bgrx =
+            convert_pipewire_buffer_to_rgba(&src, 2, 2, 12, PipeWirePixelFormat::Bgrx).unwrap();
+        assert_eq!(
+            rgba_bgrx,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 255,
+                90, 80, 70, 255, 120, 110, 100, 255,
+            ]
+        );
+
+        let rgba_bgra =
+            convert_pipewire_buffer_to_rgba(&src, 2, 2, 12, PipeWirePixelFormat::Bgra).unwrap();
+        assert_eq!(
+            rgba_bgra,
+            vec![
+                30, 20, 10, 0, 60, 50, 40, 0,
+                90, 80, 70, 128, 120, 110, 100, 200,
+            ]
+        );
+    }
+
+    #[test]
+    fn convert_rgbx_and_rgba_and_rejects_short_buffer() {
+        let src = vec![1, 2, 3, 42, 4, 5, 6, 99];
+        let rgba =
+            convert_pipewire_buffer_to_rgba(&src, 2, 1, 8, PipeWirePixelFormat::Rgba).unwrap();
+        assert_eq!(rgba, src);
+
+        let rgbx =
+            convert_pipewire_buffer_to_rgba(&src, 2, 1, 8, PipeWirePixelFormat::Rgbx).unwrap();
+        assert_eq!(rgbx, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+
+        assert!(
+            convert_pipewire_buffer_to_rgba(&src[..4], 2, 1, 8, PipeWirePixelFormat::Rgba)
+                .is_none()
+        );
+        assert!(
+            convert_pipewire_buffer_to_rgba(&src, 2, 1, 4, PipeWirePixelFormat::Rgba).is_none()
+        );
+    }
+
+    #[test]
+    fn frame_slot_wakes_waiter_when_frame_pushed() {
+        let slot = Arc::new(PipeWireFrameSlot::new());
+        let producer = Arc::clone(&slot);
+
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            producer.push_pipewire_frame(CapturedFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 0, 0, 255],
+                region: RegionRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                    scale: 1.0,
+                },
+                sequence: 1,
+            });
+        });
+
+        let frame = slot
+            .wait_for_frame(Duration::from_secs(1))
+            .expect("condvar waiter should receive frame before timeout");
+        assert_eq!(frame.sequence, 1);
+        assert_eq!(frame.rgba, vec![255, 0, 0, 255]);
+        handle.join().unwrap();
     }
 }
