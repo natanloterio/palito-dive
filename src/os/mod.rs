@@ -1,4 +1,12 @@
+pub mod macos;
 pub mod wayland;
+pub mod windows;
+pub mod x11;
+
+pub use macos::MacOsAdapter;
+pub use wayland::WaylandAdapter;
+pub use windows::WindowsAdapter;
+pub use x11::X11Adapter;
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -462,5 +470,120 @@ impl OverlayRenderer for MockOverlayRenderer {
 
     fn is_degraded(&self) -> bool {
         false
+    }
+}
+
+/// Supported desktop platform adapter backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformKind {
+    Wayland,
+    X11,
+    MacOs,
+    Windows,
+}
+
+/// Environment snapshot used by [`PlatformAdapterFactory::detect_from_env`] to select
+/// the active OS/display-server backend deterministically.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlatformEnv {
+    pub target_os: String,
+    pub xdg_session_type: Option<String>,
+    pub wayland_display: Option<String>,
+    pub display: Option<String>,
+}
+
+impl PlatformEnv {
+    /// Capture the live target OS and display session environment variables.
+    pub fn current() -> Self {
+        Self {
+            target_os: std::env::consts::OS.to_string(),
+            xdg_session_type: std::env::var("XDG_SESSION_TYPE").ok(),
+            wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
+            display: std::env::var("DISPLAY").ok(),
+        }
+    }
+}
+
+/// Factory for detecting the active desktop platform and instantiating the matching
+/// pluggable [`OsAdapter`] backend.
+pub struct PlatformAdapterFactory;
+
+impl PlatformAdapterFactory {
+    /// Detect the appropriate [`PlatformKind`] for the current host OS and display session.
+    pub fn detect() -> OsResult<PlatformKind> {
+        Self::detect_from_env(&PlatformEnv::current())
+    }
+
+    /// Detect the appropriate [`PlatformKind`] from an explicit [`PlatformEnv`] snapshot.
+    pub fn detect_from_env(env: &PlatformEnv) -> OsResult<PlatformKind> {
+        match env.target_os.as_str() {
+            "macos" => Ok(PlatformKind::MacOs),
+            "windows" => Ok(PlatformKind::Windows),
+            "linux" => {
+                let xdg = env
+                    .xdg_session_type
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let has_wayland = env
+                    .wayland_display
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_x11 = env
+                    .display
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+
+                if xdg.as_deref() == Some("wayland") || has_wayland {
+                    Ok(PlatformKind::Wayland)
+                } else if xdg.as_deref() == Some("x11") || has_x11 {
+                    Ok(PlatformKind::X11)
+                } else {
+                    Err(OsError::Unavailable(
+                        "no Wayland or X11 display session detected on Linux".into(),
+                    ))
+                }
+            }
+            other => Err(OsError::Unavailable(format!(
+                "unsupported target OS for desktop automation: {other}"
+            ))),
+        }
+    }
+
+    /// Instantiate a pluggable [`OsAdapter`] backend for the requested [`PlatformKind`].
+    pub fn create_for_platform(
+        kind: PlatformKind,
+        region: RegionRect,
+    ) -> OsResult<Box<dyn OsAdapter>> {
+        match kind {
+            PlatformKind::MacOs => Ok(Box::new(macos::MacOsAdapter::new(
+                macos::MacOsSessionConfig::default(),
+                region,
+            ))),
+            PlatformKind::Windows => Ok(Box::new(windows::WindowsAdapter::new(
+                windows::WindowsSessionConfig::default(),
+                region,
+            ))),
+            PlatformKind::X11 => Ok(Box::new(x11::X11Adapter::new(
+                x11::X11SessionConfig::default(),
+                region,
+            ))),
+            PlatformKind::Wayland => {
+                #[cfg(not(all(feature = "wayland", target_os = "linux")))]
+                {
+                    let _ = region;
+                    wayland::WaylandAdapter::connect(wayland::WaylandSessionConfig::default())
+                        .map(|adapter| Box::new(adapter) as Box<dyn OsAdapter>)
+                }
+                #[cfg(all(feature = "wayland", target_os = "linux"))]
+                {
+                    let _ = region;
+                    Err(OsError::Unavailable(
+                        "WaylandAdapter requires async portal handshake via WaylandAdapter::connect().await"
+                            .into(),
+                    ))
+                }
+            }
+        }
     }
 }
