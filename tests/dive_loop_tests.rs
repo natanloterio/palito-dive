@@ -1,12 +1,13 @@
 use palito::engine::FinishReason;
+use palito::manager::client::ImageInput;
 use palito::manager::{
     CancelFlag, EvictableModel, HardwareProbe, LlmFinish, LlmRequest, LlmStreamSender,
     ManagedEngine, Manifest, ModelCapabilities, ModelId, ModelKind, ModelManager, VramArbiter,
 };
 use palito_dive::agent::{
     ActionSchema, AgentError, AgentResult, CropRect, DiveSession, DiveSessionConfig, Grounder,
-    PlanStep, Planner, SessionStopReason, TrajectoryEntry, UnifiedSingleModelAgent,
-    compute_crop_window, frame_rgba_to_rgb, reproject_crop_coord,
+    PlanStep, Planner, SessionStopReason, StopReason, TrajectoryEntry, UnifiedSingleModelAgent,
+    compute_crop_window, frame_diff_ratio, frame_rgba_to_rgb, reproject_crop_coord,
 };
 use palito_dive::os::{
     CapturedFrame, KillSwitchFlag, MockOsAdapter, MouseButton, NormalizedCoord, OsAdapter,
@@ -715,4 +716,321 @@ fn test_frame_rgba_to_rgb_strips_alpha() {
         &*rgb,
         &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
     );
+}
+
+#[test]
+fn test_frame_diff_ratio_identical_and_changed_frames() {
+    let base = CapturedFrame {
+        width: 2,
+        height: 2,
+        rgba: vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ],
+        region: RegionRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2.0,
+            height: 2.0,
+            scale: 1.0,
+        },
+        sequence: 1,
+    };
+
+    // Identical frames must have 0.0 diff ratio.
+    assert_eq!(frame_diff_ratio(&base, &base), 0.0);
+
+    // Alpha-only change with identical RGB must also be 0.0.
+    let mut alpha_only = base.clone();
+    alpha_only.rgba[3] = 0;
+    assert_eq!(frame_diff_ratio(&base, &alpha_only), 0.0);
+
+    // Changing 1 of 4 pixels yields 0.25 (> 0.0).
+    let mut one_pixel_changed = base.clone();
+    one_pixel_changed.rgba[0] = 250;
+    let ratio = frame_diff_ratio(&base, &one_pixel_changed);
+    assert!(
+        (ratio - 0.25).abs() < 1e-6,
+        "expected 0.25 diff ratio for 1/4 changed pixels, got {ratio}"
+    );
+    assert!(ratio > 0.0);
+
+    // Dimension mismatch yields 1.0.
+    let mut resized = base.clone();
+    resized.width = 4;
+    assert_eq!(frame_diff_ratio(&base, &resized), 1.0);
+}
+
+#[test]
+fn test_stuck_detection_stops_after_three_unchanged_frames() {
+    let static_frame = CapturedFrame {
+        width: 4,
+        height: 4,
+        rgba: vec![128; 4 * 4 * 4],
+        region: RegionRect {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+            scale: 1.0,
+        },
+        sequence: 1,
+    };
+    let os = Arc::new(MockOsAdapter::with_frame(static_frame));
+
+    // Script 6 click actions (never "done"); with default max_stuck_steps == 3,
+    // the session must stop after 3 actions that produced unchanged frames.
+    let steps = (0..6)
+        .map(|i| PlanStep {
+            thought: format!("Click attempt {i}"),
+            target_desc: "Unresponsive button".into(),
+            action: "click".into(),
+            text: None,
+        })
+        .collect();
+    let planner = Arc::new(ScriptedPlanner::new(steps));
+    let grounder = Arc::new(ScriptedGrounder::new(vec![
+        NormalizedCoord::new(500, 500).unwrap();
+        6
+    ]));
+
+    let session = DiveSession::new(
+        os.clone(),
+        planner,
+        grounder,
+        DiveSessionConfig {
+            max_steps: 10,
+            record_dir: None,
+        },
+    );
+
+    let report = session
+        .run_instruction("Click the frozen button")
+        .expect("stuck detection must terminate cleanly");
+
+    assert_eq!(report.stop_reason, StopReason::StuckDetected);
+    assert_eq!(report.stop_reason, SessionStopReason::StuckDetected);
+    assert_eq!(
+        report.steps_executed, 3,
+        "should stop after 3 consecutive unchanged actions"
+    );
+    assert_eq!(os.recorded_actions().len(), 3);
+}
+
+struct RecordingMockEngine {
+    id: ModelId,
+    kind: ModelKind,
+    caps: ModelCapabilities,
+    calls: AtomicUsize,
+    recorded_images: Arc<std::sync::Mutex<Vec<Vec<ImageInput>>>>,
+}
+
+impl EvictableModel for RecordingMockEngine {
+    fn evict_gpu(&self) -> palito::Result<()> {
+        Ok(())
+    }
+
+    fn reload_gpu(&self) -> palito::Result<()> {
+        Ok(())
+    }
+}
+
+impl ManagedEngine for RecordingMockEngine {
+    fn model_id(&self) -> &ModelId {
+        &self.id
+    }
+
+    fn kind(&self) -> ModelKind {
+        self.kind
+    }
+
+    fn capabilities(&self) -> &ModelCapabilities {
+        &self.caps
+    }
+
+    fn generate_llm_stream(
+        &self,
+        request: LlmRequest,
+        _cancel: CancelFlag,
+        tx: &LlmStreamSender,
+    ) -> palito::Result<LlmFinish> {
+        self.recorded_images
+            .lock()
+            .unwrap()
+            .push(request.images.clone());
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let reply = if request.prompt.contains("desktop automation planner") {
+            if call == 0 {
+                r#"{"thought":"Click icon","target_desc":"Icon","action":"click"}"#
+            } else {
+                r#"{"thought":"Done","target_desc":"none","action":"done"}"#
+            }
+        } else {
+            r#"{"x":250,"y":750}"#
+        };
+        tx.send_text(reply)?;
+        Ok(LlmFinish {
+            finish_reason: FinishReason::Stop,
+            prompt_tokens: 16,
+            cached_tokens: 0,
+            generated_tokens: 8,
+            ttft_ns: 1_000,
+            tokens_per_second: 100.0,
+        })
+    }
+}
+
+#[test]
+fn test_unified_agent_wires_raw_rgb_for_vlm_and_falls_back_for_text_only() {
+    let full_rgba_frame = CapturedFrame {
+        width: 2,
+        height: 2,
+        rgba: vec![
+            1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255,
+        ],
+        region: RegionRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2.0,
+            height: 2.0,
+            scale: 1.0,
+        },
+        sequence: 1,
+    };
+    let expected_rgb: Arc<[u8]> = Arc::from(vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+    // 1. Vision-capable role (kind = "vlm") receives ImageInput::RawRgb directly.
+    let vlm_manifest = Manifest::from_toml_str(
+        r#"
+manifest_version = 1
+
+[runtime]
+backend = "cpu"
+
+[models.vlm]
+kind = "vlm"
+source = "file:///tmp/mock-vlm.gguf"
+residency = "cpu_only"
+
+[roles]
+planner = "vlm"
+grounder = "vlm"
+"#,
+    )
+    .expect("valid vlm manifest");
+    let hw = HardwareProbe::detect(Some("cpu"), 0);
+    let resolved_vlm = vlm_manifest
+        .resolve_profile(&hw, None)
+        .expect("resolve vlm");
+    let vlm_images = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let vlm_images_ref = Arc::clone(&vlm_images);
+    let vlm_factory: palito::manager::EngineFactory = Arc::new(move |id, spec| {
+        Ok(Arc::new(RecordingMockEngine {
+            id: id.clone(),
+            kind: spec.kind,
+            caps: spec.effective_capabilities(),
+            calls: AtomicUsize::new(0),
+            recorded_images: Arc::clone(&vlm_images_ref),
+        }))
+    });
+    let vlm_manager = ModelManager::from_manifest_with_factory(
+        resolved_vlm,
+        Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 512 * 1024 * 1024)),
+        vlm_factory,
+    )
+    .expect("build vlm ModelManager");
+
+    let vlm_agent = Arc::new(UnifiedSingleModelAgent::new(vlm_manager));
+    let vlm_os = Arc::new(MockOsAdapter::with_frame(full_rgba_frame.clone()));
+    let vlm_session = DiveSession::new(
+        vlm_os,
+        vlm_agent.clone(),
+        vlm_agent,
+        DiveSessionConfig::default(),
+    );
+    let vlm_report = vlm_session
+        .run_instruction("Click icon")
+        .expect("VLM session must succeed");
+    assert_eq!(vlm_report.stop_reason, SessionStopReason::Completed);
+
+    let captured_vlm = vlm_images.lock().unwrap();
+    assert!(
+        captured_vlm.len() >= 2,
+        "expected planner and grounder requests"
+    );
+    for (idx, imgs) in captured_vlm.iter().enumerate() {
+        assert_eq!(
+            imgs.as_slice(),
+            &[ImageInput::RawRgb {
+                width: 2,
+                height: 2,
+                data: Arc::clone(&expected_rgb),
+            }],
+            "VLM request {idx} must include ImageInput::RawRgb"
+        );
+    }
+
+    // 2. Text-only role (kind = "llm", e.g. SmolLM2-135M) gracefully falls back to text-only.
+    let llm_manifest = Manifest::from_toml_str(
+        r#"
+manifest_version = 1
+
+[runtime]
+backend = "cpu"
+
+[models.smollm2]
+kind = "llm"
+source = "file:///tmp/mock-smollm2.gguf"
+residency = "cpu_only"
+
+[roles]
+planner = "smollm2"
+grounder = "smollm2"
+"#,
+    )
+    .expect("valid llm manifest");
+    let resolved_llm = llm_manifest
+        .resolve_profile(&hw, None)
+        .expect("resolve llm");
+    let llm_images = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let llm_images_ref = Arc::clone(&llm_images);
+    let llm_factory: palito::manager::EngineFactory = Arc::new(move |id, spec| {
+        Ok(Arc::new(RecordingMockEngine {
+            id: id.clone(),
+            kind: spec.kind,
+            caps: spec.effective_capabilities(),
+            calls: AtomicUsize::new(0),
+            recorded_images: Arc::clone(&llm_images_ref),
+        }))
+    });
+    let llm_manager = ModelManager::from_manifest_with_factory(
+        resolved_llm,
+        Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 512 * 1024 * 1024)),
+        llm_factory,
+    )
+    .expect("build llm ModelManager");
+
+    let llm_agent = Arc::new(UnifiedSingleModelAgent::new(llm_manager));
+    let llm_os = Arc::new(MockOsAdapter::with_frame(full_rgba_frame));
+    let llm_session = DiveSession::new(
+        llm_os,
+        llm_agent.clone(),
+        llm_agent,
+        DiveSessionConfig::default(),
+    );
+    let llm_report = llm_session
+        .run_instruction("Click icon")
+        .expect("text-only LLM session must gracefully fall back without CapabilityMismatch");
+    assert_eq!(llm_report.stop_reason, SessionStopReason::Completed);
+
+    let captured_llm = llm_images.lock().unwrap();
+    assert!(
+        captured_llm.len() >= 2,
+        "expected planner and grounder requests"
+    );
+    for (idx, imgs) in captured_llm.iter().enumerate() {
+        assert!(
+            imgs.is_empty(),
+            "text-only LLM request {idx} must omit images"
+        );
+    }
 }

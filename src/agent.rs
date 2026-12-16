@@ -3,6 +3,7 @@ use crate::os::{
     OsError, RegionRect, UiAction,
 };
 use palito::grammar::JsonSchema;
+use palito::manager::client::ImageInput;
 use palito::manager::{
     CancelFlag, LlmRequest, ManagerError, ModelManager, Priority, RoleId, Target,
 };
@@ -273,6 +274,21 @@ fn coord_json_schema() -> JsonSchema {
     .expect("GroundedPoint JSON schema must be valid")
 }
 
+fn maybe_attach_frame_image(
+    mut request: LlmRequest,
+    vision_capable: bool,
+    frame: &CapturedFrame,
+) -> LlmRequest {
+    if vision_capable && let Some(data) = frame_rgba_to_rgb(frame) {
+        request = request.with_image(ImageInput::RawRgb {
+            width: frame.width,
+            height: frame.height,
+            data,
+        });
+    }
+    request
+}
+
 impl Planner for UnifiedSingleModelAgent {
     fn plan(
         &self,
@@ -296,9 +312,13 @@ impl Planner for UnifiedSingleModelAgent {
             frame.width, frame.height, frame.sequence, SUPPORTED_ACTIONS
         );
 
-        let request = LlmRequest::from_prompt(prompt)
-            .with_priority(Priority::Interactive)
-            .with_json_schema(plan_step_json_schema());
+        let request = maybe_attach_frame_image(
+            LlmRequest::from_prompt(prompt)
+                .with_priority(Priority::Interactive)
+                .with_json_schema(plan_step_json_schema()),
+            client.capabilities().vision,
+            frame,
+        );
 
         let stream = client.generate_stream(request, cancel.clone())?;
         let (text, _finish) = stream.collect_text().map_err(|e| match e {
@@ -336,9 +356,13 @@ impl Grounder for UnifiedSingleModelAgent {
             frame.width, frame.height, plan.thought, plan.action, plan.target_desc
         );
 
-        let request = LlmRequest::from_prompt(prompt)
-            .with_priority(Priority::Interactive)
-            .with_json_schema(coord_json_schema());
+        let request = maybe_attach_frame_image(
+            LlmRequest::from_prompt(prompt)
+                .with_priority(Priority::Interactive)
+                .with_json_schema(coord_json_schema()),
+            client.capabilities().vision,
+            frame,
+        );
 
         let stream = client.generate_stream(request, cancel.clone())?;
         let (text, _finish) = stream.collect_text().map_err(|e| match e {
@@ -424,7 +448,19 @@ pub enum SessionStopReason {
     Completed,
     Cancelled,
     MaxStepsReached,
+    StuckDetected,
 }
+
+/// Alias for [`SessionStopReason`].
+pub type StopReason = SessionStopReason;
+
+/// Default visual change ratio threshold below which two consecutive frames are
+/// considered unchanged (`0.5%`).
+pub const DEFAULT_STUCK_DIFF_THRESHOLD: f32 = 0.005;
+
+/// Default number of consecutive unchanged actions before [`DiveSession`] stops
+/// with [`SessionStopReason::StuckDetected`].
+pub const DEFAULT_MAX_STUCK_STEPS: usize = 3;
 
 /// Summary returned by [`DiveSession::run_instruction`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -584,6 +620,44 @@ pub fn frame_rgba_to_rgb(frame: &CapturedFrame) -> Option<Arc<[u8]>> {
     Some(Arc::from(rgb))
 }
 
+/// Compute the fraction of changed pixels in `[0.0, 1.0]` between two captured RGBA8 frames.
+///
+/// - Returns `0.0` when both frames have identical RGB pixel content (or both are empty).
+/// - Returns `1.0` when frame dimensions or buffer lengths differ.
+/// - Otherwise compares pixels in RGBA8 strides (RGB channels) and returns
+///   `changed_pixels / total_pixels`.
+pub fn frame_diff_ratio(prev: &CapturedFrame, curr: &CapturedFrame) -> f32 {
+    if prev.width != curr.width || prev.height != curr.height {
+        return 1.0;
+    }
+    if prev.rgba.len() != curr.rgba.len() {
+        return 1.0;
+    }
+    if prev.rgba.is_empty() {
+        return 0.0;
+    }
+
+    let total_pixels = prev.rgba.len() / 4;
+    if total_pixels == 0 {
+        let diff_bytes = prev
+            .rgba
+            .iter()
+            .zip(&curr.rgba)
+            .filter(|(a, b)| a != b)
+            .count();
+        return diff_bytes as f32 / prev.rgba.len() as f32;
+    }
+
+    let changed_pixels = prev
+        .rgba
+        .chunks_exact(4)
+        .zip(curr.rgba.chunks_exact(4))
+        .filter(|(a, b)| a[0] != b[0] || a[1] != b[1] || a[2] != b[2])
+        .count();
+
+    changed_pixels as f32 / total_pixels as f32
+}
+
 fn is_click_action(action: &str) -> bool {
     matches!(
         action.trim().to_ascii_lowercase().as_str(),
@@ -599,6 +673,8 @@ pub struct DiveSession {
     grounder: Arc<dyn Grounder>,
     config: DiveSessionConfig,
     two_pass_crop_size: Option<u32>,
+    max_stuck_steps: usize,
+    stuck_diff_threshold: f32,
 }
 
 impl DiveSession {
@@ -614,6 +690,8 @@ impl DiveSession {
             grounder,
             config,
             two_pass_crop_size: None,
+            max_stuck_steps: DEFAULT_MAX_STUCK_STEPS,
+            stuck_diff_threshold: DEFAULT_STUCK_DIFF_THRESHOLD,
         }
     }
 
@@ -627,6 +705,20 @@ impl DiveSession {
     /// Configure an optional two-pass coarse-to-fine crop window size.
     pub fn with_crop_size(mut self, crop_size: Option<u32>) -> Self {
         self.two_pass_crop_size = crop_size.filter(|&s| s > 0);
+        self
+    }
+
+    /// Configure how many consecutive actions producing `< stuck_diff_threshold` visual change
+    /// trigger [`SessionStopReason::StuckDetected`] (default: `3`). Passing `0` disables stuck detection.
+    pub fn with_max_stuck_steps(mut self, max_stuck_steps: usize) -> Self {
+        self.max_stuck_steps = max_stuck_steps;
+        self
+    }
+
+    /// Configure the frame-diff ratio threshold below which consecutive frames are considered
+    /// visually unchanged (default: `0.005`, i.e. 0.5%).
+    pub fn with_stuck_diff_threshold(mut self, threshold: f32) -> Self {
+        self.stuck_diff_threshold = threshold.clamp(0.0, 1.0);
         self
     }
 
@@ -656,6 +748,8 @@ impl DiveSession {
 
         let kill_switch = self.os.kill_switch_flag();
         let mut history = Vec::new();
+        let mut prev_frame: Option<CapturedFrame> = None;
+        let mut consecutive_stuck_steps: usize = 0;
 
         for step in 0..self.config.max_steps {
             if self.check_cancelled(&kill_switch, &cancel) {
@@ -676,6 +770,25 @@ impl DiveSession {
                     history,
                     trajectory_path,
                 });
+            }
+
+            if self.max_stuck_steps > 0
+                && let Some(ref prev) = prev_frame
+            {
+                let diff = frame_diff_ratio(prev, &frame);
+                if diff < self.stuck_diff_threshold {
+                    consecutive_stuck_steps += 1;
+                    if consecutive_stuck_steps >= self.max_stuck_steps {
+                        return Ok(SessionReport {
+                            stop_reason: SessionStopReason::StuckDetected,
+                            steps_executed: history.len(),
+                            history,
+                            trajectory_path,
+                        });
+                    }
+                } else {
+                    consecutive_stuck_steps = 0;
+                }
             }
 
             let plan = match self.planner.plan(instruction, &frame, &history, &cancel) {
@@ -802,6 +915,7 @@ impl DiveSession {
             }
 
             history.push(schema);
+            prev_frame = Some(frame);
         }
 
         Ok(SessionReport {
