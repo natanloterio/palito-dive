@@ -1,0 +1,615 @@
+use crate::os::{
+    CapturedFrame, KillSwitchFlag, MouseButton, NORMALIZED_MAX, NormalizedCoord, OsAdapter,
+    OsError, UiAction,
+};
+use palito::grammar::JsonSchema;
+use palito::manager::{
+    CancelFlag, LlmRequest, ManagerError, ModelManager, Priority, RoleId, Target,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use thiserror::Error;
+
+/// Errors returned by the desktop agent loop, schema validator, or trajectory logger.
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("OS adapter error: {0}")]
+    Os(#[from] OsError),
+    #[error("model manager error: {0}")]
+    Manager(#[from] ManagerError),
+    #[error("invalid action payload: {0}")]
+    InvalidAction(String),
+    #[error("session cancelled by kill switch")]
+    Cancelled,
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub type AgentResult<T> = std::result::Result<T, AgentError>;
+
+const SUPPORTED_ACTIONS: &[&str] = &[
+    "click",
+    "double_click",
+    "right_click",
+    "middle_click",
+    "move",
+    "scroll",
+    "type_text",
+    "key_press",
+    "wait",
+    "done",
+];
+
+/// Decomposed action payload produced by the Planner + Grounder loop.
+///
+/// Coordinates `(x, y)` are normalized to `0..=1000` (resolution- and HiDPI-independent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionSchema {
+    pub thought: String,
+    pub target_desc: String,
+    pub action: String,
+    pub x: u16,
+    pub y: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl ActionSchema {
+    /// Parse a JSON action payload and validate both the action name and coordinate bounds (`0..=1000`).
+    pub fn parse_and_validate(raw: &str) -> AgentResult<Self> {
+        let trimmed = strip_code_fences(raw);
+        let parsed: Self = serde_json::from_str(trimmed)
+            .map_err(|e| AgentError::InvalidAction(format!("failed to parse action JSON: {e}")))?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    /// Validate that `action` is supported and `(x, y)` lie within `0..=1000`.
+    pub fn validate(&self) -> AgentResult<()> {
+        if self.x > NORMALIZED_MAX || self.y > NORMALIZED_MAX {
+            return Err(AgentError::InvalidAction(format!(
+                "coordinates ({}, {}) out of bounds 0..={NORMALIZED_MAX}",
+                self.x, self.y
+            )));
+        }
+        let normalized_action = self.action.trim().to_ascii_lowercase();
+        if !SUPPORTED_ACTIONS.contains(&normalized_action.as_str()) {
+            return Err(AgentError::InvalidAction(format!(
+                "unsupported action '{}'",
+                self.action
+            )));
+        }
+        Ok(())
+    }
+
+    /// Convert this validated `ActionSchema` into an `OsAdapter` `UiAction`.
+    /// Returns `Ok(None)` when `action == "done"`.
+    pub fn to_ui_action(&self) -> AgentResult<Option<UiAction>> {
+        self.validate()?;
+        let coord = NormalizedCoord::new(self.x, self.y)
+            .map_err(|e| AgentError::InvalidAction(e.to_string()))?;
+
+        match self.action.trim().to_ascii_lowercase().as_str() {
+            "done" => Ok(None),
+            "click" => Ok(Some(UiAction::Click {
+                coord,
+                button: MouseButton::Left,
+            })),
+            "right_click" => Ok(Some(UiAction::Click {
+                coord,
+                button: MouseButton::Right,
+            })),
+            "middle_click" => Ok(Some(UiAction::Click {
+                coord,
+                button: MouseButton::Middle,
+            })),
+            "double_click" => Ok(Some(UiAction::DoubleClick {
+                coord,
+                button: MouseButton::Left,
+            })),
+            "move" => Ok(Some(UiAction::Move { coord })),
+            "scroll" => Ok(Some(UiAction::Scroll {
+                coord,
+                dx: 0.0,
+                dy: -120.0,
+            })),
+            "type_text" => Ok(Some(UiAction::TypeText {
+                text: self
+                    .text
+                    .clone()
+                    .unwrap_or_else(|| self.target_desc.clone()),
+            })),
+            "key_press" => Ok(Some(UiAction::KeyPress {
+                key: self
+                    .text
+                    .clone()
+                    .unwrap_or_else(|| self.target_desc.clone()),
+            })),
+            "wait" => Ok(Some(UiAction::Wait { millis: 250 })),
+            other => Err(AgentError::InvalidAction(format!(
+                "unsupported action '{other}'"
+            ))),
+        }
+    }
+
+    /// JSON Schema for grammar-constrained decoding of `{ thought, target_desc, action, x, y }`.
+    pub fn json_schema() -> JsonSchema {
+        JsonSchema::new(json!({
+            "type": "object",
+            "properties": {
+                "thought": { "type": "string" },
+                "target_desc": { "type": "string" },
+                "action": {
+                    "type": "string",
+                    "enum": SUPPORTED_ACTIONS
+                },
+                "x": { "type": "integer", "minimum": 0, "maximum": NORMALIZED_MAX },
+                "y": { "type": "integer", "minimum": 0, "maximum": NORMALIZED_MAX },
+                "text": { "type": "string" }
+            },
+            "required": ["thought", "target_desc", "action", "x", "y"],
+            "additionalProperties": false
+        }))
+        .expect("ActionSchema JSON schema must be valid")
+    }
+}
+
+/// Semantic plan emitted by a [`Planner`] before coordinate grounding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub thought: String,
+    pub target_desc: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// High-level reasoning trait that decides *what* UI target to interact with next.
+pub trait Planner: Send + Sync {
+    fn plan(
+        &self,
+        instruction: &str,
+        frame: &CapturedFrame,
+        history: &[ActionSchema],
+        cancel: &CancelFlag,
+    ) -> AgentResult<PlanStep>;
+}
+
+/// Visual localization trait that maps a semantic `target_desc` onto a normalized `0..=1000` coordinate.
+pub trait Grounder: Send + Sync {
+    fn ground(
+        &self,
+        plan: &PlanStep,
+        frame: &CapturedFrame,
+        cancel: &CancelFlag,
+    ) -> AgentResult<NormalizedCoord>;
+}
+
+/// Unified agent backed by Palito's [`ModelManager`], routing planning to
+/// `Target::Role("planner")` and grounding to `Target::Role("grounder")`.
+///
+/// Under single-model profiles (such as `compact_8gb`), both roles resolve to the
+/// same deduplicated physical model inside `ModelManager`.
+pub struct UnifiedSingleModelAgent {
+    manager: Arc<ModelManager>,
+    planner_target: Target,
+    grounder_target: Target,
+}
+
+impl UnifiedSingleModelAgent {
+    pub fn new(manager: Arc<ModelManager>) -> Self {
+        Self {
+            manager,
+            planner_target: Target::Role(RoleId::from("planner")),
+            grounder_target: Target::Role(RoleId::from("grounder")),
+        }
+    }
+
+    pub fn with_targets(
+        manager: Arc<ModelManager>,
+        planner_target: Target,
+        grounder_target: Target,
+    ) -> Self {
+        Self {
+            manager,
+            planner_target,
+            grounder_target,
+        }
+    }
+
+    pub fn manager(&self) -> &Arc<ModelManager> {
+        &self.manager
+    }
+
+    pub fn planner_target(&self) -> &Target {
+        &self.planner_target
+    }
+
+    pub fn grounder_target(&self) -> &Target {
+        &self.grounder_target
+    }
+}
+
+#[derive(Deserialize)]
+struct GroundedPoint {
+    x: u16,
+    y: u16,
+}
+
+fn plan_step_json_schema() -> JsonSchema {
+    JsonSchema::new(json!({
+        "type": "object",
+        "properties": {
+            "thought": { "type": "string" },
+            "target_desc": { "type": "string" },
+            "action": {
+                "type": "string",
+                "enum": SUPPORTED_ACTIONS
+            },
+            "text": { "type": "string" }
+        },
+        "required": ["thought", "target_desc", "action"],
+        "additionalProperties": false
+    }))
+    .expect("PlanStep JSON schema must be valid")
+}
+
+fn coord_json_schema() -> JsonSchema {
+    JsonSchema::new(json!({
+        "type": "object",
+        "properties": {
+            "x": { "type": "integer", "minimum": 0, "maximum": NORMALIZED_MAX },
+            "y": { "type": "integer", "minimum": 0, "maximum": NORMALIZED_MAX }
+        },
+        "required": ["x", "y"],
+        "additionalProperties": false
+    }))
+    .expect("GroundedPoint JSON schema must be valid")
+}
+
+impl Planner for UnifiedSingleModelAgent {
+    fn plan(
+        &self,
+        instruction: &str,
+        frame: &CapturedFrame,
+        history: &[ActionSchema],
+        cancel: &CancelFlag,
+    ) -> AgentResult<PlanStep> {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+
+        let client = self.manager.llm(self.planner_target.clone())?;
+        let history_json = serde_json::to_string(history)?;
+        let prompt = format!(
+            "You are a desktop automation planner.\n\
+             Instruction: {instruction}\n\
+             Screen frame: {}x{} (sequence {}).\n\
+             Previous steps: {history_json}\n\
+             Respond with a JSON object containing keys: thought, target_desc, action (one of {:?}), and optional text.",
+            frame.width, frame.height, frame.sequence, SUPPORTED_ACTIONS
+        );
+
+        let request = LlmRequest::from_prompt(prompt)
+            .with_priority(Priority::Interactive)
+            .with_json_schema(plan_step_json_schema());
+
+        let stream = client.generate_stream(request, cancel.clone())?;
+        let (text, _finish) = stream.collect_text().map_err(|e| match e {
+            ManagerError::Cancelled => AgentError::Cancelled,
+            other => AgentError::Manager(other),
+        })?;
+
+        let trimmed = strip_code_fences(&text);
+        let step: PlanStep = serde_json::from_str(trimmed).map_err(|e| {
+            AgentError::InvalidAction(format!("planner produced invalid JSON: {e}"))
+        })?;
+        Ok(step)
+    }
+}
+
+impl Grounder for UnifiedSingleModelAgent {
+    fn ground(
+        &self,
+        plan: &PlanStep,
+        frame: &CapturedFrame,
+        cancel: &CancelFlag,
+    ) -> AgentResult<NormalizedCoord> {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+
+        let client = self.manager.llm(self.grounder_target.clone())?;
+        let prompt = format!(
+            "You are a desktop UI grounder.\n\
+             Locate the target element on a {}x{} screen using normalized 0..=1000 coordinates.\n\
+             Thought: {}\n\
+             Action: {}\n\
+             Target description: {}\n\
+             Respond with JSON {{\"x\": <0..1000>, \"y\": <0..1000>}}.",
+            frame.width, frame.height, plan.thought, plan.action, plan.target_desc
+        );
+
+        let request = LlmRequest::from_prompt(prompt)
+            .with_priority(Priority::Interactive)
+            .with_json_schema(coord_json_schema());
+
+        let stream = client.generate_stream(request, cancel.clone())?;
+        let (text, _finish) = stream.collect_text().map_err(|e| match e {
+            ManagerError::Cancelled => AgentError::Cancelled,
+            other => AgentError::Manager(other),
+        })?;
+
+        let trimmed = strip_code_fences(&text);
+        let point: GroundedPoint = serde_json::from_str(trimmed).map_err(|e| {
+            AgentError::InvalidAction(format!("grounder produced invalid JSON: {e}"))
+        })?;
+        NormalizedCoord::new(point.x, point.y)
+            .map_err(|e| AgentError::InvalidAction(e.to_string()))
+    }
+}
+
+/// One JSONL record written to `<record_dir>/trajectory.jsonl` when `--record` is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrajectoryEntry {
+    pub step: usize,
+    pub thought: String,
+    pub target_desc: String,
+    pub action: String,
+    pub x: u16,
+    pub y: u16,
+}
+
+/// Local opt-in JSONL trajectory logger for fine-tuning and replay debugging.
+pub struct TrajectoryRecorder {
+    path: PathBuf,
+}
+
+impl TrajectoryRecorder {
+    pub fn new(dir: impl AsRef<Path>) -> AgentResult<Self> {
+        fs::create_dir_all(dir.as_ref())?;
+        let path = dir.as_ref().join("trajectory.jsonl");
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn record_step(&self, step: usize, schema: &ActionSchema) -> AgentResult<()> {
+        let entry = TrajectoryEntry {
+            step,
+            thought: schema.thought.clone(),
+            target_desc: schema.target_desc.clone(),
+            action: schema.action.clone(),
+            x: schema.x,
+            y: schema.y,
+        };
+        let line = serde_json::to_string(&entry)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        writeln!(file, "{line}")?;
+        file.flush()?;
+        Ok(())
+    }
+}
+
+/// Runtime options for [`DiveSession`].
+#[derive(Debug, Clone)]
+pub struct DiveSessionConfig {
+    pub max_steps: usize,
+    pub record_dir: Option<PathBuf>,
+}
+
+impl Default for DiveSessionConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: 32,
+            record_dir: None,
+        }
+    }
+}
+
+/// Why a [`DiveSession`] run terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStopReason {
+    Completed,
+    Cancelled,
+    MaxStepsReached,
+}
+
+/// Summary returned by [`DiveSession::run_instruction`].
+#[derive(Debug, Clone)]
+pub struct SessionReport {
+    pub stop_reason: SessionStopReason,
+    pub steps_executed: usize,
+    pub history: Vec<ActionSchema>,
+    pub trajectory_path: Option<PathBuf>,
+}
+
+/// Main desktop agent loop connecting `OsAdapter`, `Planner`, `Grounder`,
+/// Kill Switch cancellation, and optional local trajectory recording.
+pub struct DiveSession {
+    os: Arc<dyn OsAdapter>,
+    planner: Arc<dyn Planner>,
+    grounder: Arc<dyn Grounder>,
+    config: DiveSessionConfig,
+}
+
+impl DiveSession {
+    pub fn new(
+        os: Arc<dyn OsAdapter>,
+        planner: Arc<dyn Planner>,
+        grounder: Arc<dyn Grounder>,
+        config: DiveSessionConfig,
+    ) -> Self {
+        Self {
+            os,
+            planner,
+            grounder,
+            config,
+        }
+    }
+
+    /// Execute a natural-language desktop instruction until completion, max steps,
+    /// or immediate Kill Switch cancellation.
+    pub fn run_instruction(&self, instruction: &str) -> AgentResult<SessionReport> {
+        let recorder = match &self.config.record_dir {
+            Some(dir) => Some(TrajectoryRecorder::new(dir)?),
+            None => None,
+        };
+        let trajectory_path = recorder.as_ref().map(|r| r.path().to_path_buf());
+
+        let kill_switch = self.os.kill_switch_flag();
+        let cancel = CancelFlag::new();
+        let mut history = Vec::new();
+
+        for step in 0..self.config.max_steps {
+            if self.check_cancelled(&kill_switch, &cancel) {
+                return Ok(SessionReport {
+                    stop_reason: SessionStopReason::Cancelled,
+                    steps_executed: history.len(),
+                    history,
+                    trajectory_path,
+                });
+            }
+
+            let frame = self.os.capture_frame()?;
+
+            if self.check_cancelled(&kill_switch, &cancel) {
+                return Ok(SessionReport {
+                    stop_reason: SessionStopReason::Cancelled,
+                    steps_executed: history.len(),
+                    history,
+                    trajectory_path,
+                });
+            }
+
+            let plan = match self.planner.plan(instruction, &frame, &history, &cancel) {
+                Ok(plan) => plan,
+                Err(AgentError::Cancelled)
+                | Err(AgentError::Manager(ManagerError::Cancelled)) => {
+                    cancel.cancel();
+                    let _ = self.os.flush_pending_input();
+                    return Ok(SessionReport {
+                        stop_reason: SessionStopReason::Cancelled,
+                        steps_executed: history.len(),
+                        history,
+                        trajectory_path,
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+
+            if self.check_cancelled(&kill_switch, &cancel) {
+                return Ok(SessionReport {
+                    stop_reason: SessionStopReason::Cancelled,
+                    steps_executed: history.len(),
+                    history,
+                    trajectory_path,
+                });
+            }
+
+            if plan.action.trim().eq_ignore_ascii_case("done") {
+                return Ok(SessionReport {
+                    stop_reason: SessionStopReason::Completed,
+                    steps_executed: history.len(),
+                    history,
+                    trajectory_path,
+                });
+            }
+
+            let coord = match self.grounder.ground(&plan, &frame, &cancel) {
+                Ok(coord) => coord,
+                Err(AgentError::Cancelled)
+                | Err(AgentError::Manager(ManagerError::Cancelled)) => {
+                    cancel.cancel();
+                    let _ = self.os.flush_pending_input();
+                    return Ok(SessionReport {
+                        stop_reason: SessionStopReason::Cancelled,
+                        steps_executed: history.len(),
+                        history,
+                        trajectory_path,
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+
+            if self.check_cancelled(&kill_switch, &cancel) {
+                return Ok(SessionReport {
+                    stop_reason: SessionStopReason::Cancelled,
+                    steps_executed: history.len(),
+                    history,
+                    trajectory_path,
+                });
+            }
+
+            let schema = ActionSchema {
+                thought: plan.thought,
+                target_desc: plan.target_desc,
+                action: plan.action,
+                x: coord.u,
+                y: coord.v,
+                text: plan.text,
+            };
+            let ui_action = schema.to_ui_action()?;
+
+            if self.check_cancelled(&kill_switch, &cancel) {
+                return Ok(SessionReport {
+                    stop_reason: SessionStopReason::Cancelled,
+                    steps_executed: history.len(),
+                    history,
+                    trajectory_path,
+                });
+            }
+
+            if let Some(action) = ui_action {
+                self.os.inject_action(&action)?;
+            }
+
+            if let Some(rec) = &recorder {
+                rec.record_step(step, &schema)?;
+            }
+
+            history.push(schema);
+        }
+
+        Ok(SessionReport {
+            stop_reason: SessionStopReason::MaxStepsReached,
+            steps_executed: history.len(),
+            history,
+            trajectory_path,
+        })
+    }
+
+    fn check_cancelled(&self, kill_switch: &KillSwitchFlag, cancel: &CancelFlag) -> bool {
+        if kill_switch.is_cancelled() || cancel.is_cancelled() {
+            cancel.cancel();
+            let _ = self.os.flush_pending_input();
+            return true;
+        }
+        false
+    }
+}
+
+fn strip_code_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        if let Some(inner) = rest.trim_start().strip_suffix("```") {
+            return inner.trim();
+        }
+    }
+    trimmed
+}

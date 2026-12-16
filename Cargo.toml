@@ -1,0 +1,20 @@
+[package]
+name = "palito-dive"
+version = "0.1.0"
+edition = "2024"
+description = "Local desktop automation agent powered by Palito"
+
+[features]
+default = []
+wayland = ["dep:ashpd", "dep:pipewire", "dep:reis"]
+
+[dependencies]
+palito = { path = "/home/loterio/.local/share/opencode/worktree/673124/phase1-model-manager-and-palito-dive", default-features = false }
+clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+ashpd = { version = "0.10", optional = true }
+pipewire = { version = "0.8", optional = true }
+reis = { version = "0.7", optional = true }
