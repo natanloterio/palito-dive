@@ -332,3 +332,135 @@ impl OsAdapter for MockOsAdapter {
         self.kill_switch.clone()
     }
 }
+
+/// A target highlight marker rendered on the desktop overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayTarget {
+    pub coord: NormalizedCoord,
+    pub label: Option<String>,
+}
+
+/// Pluggable desktop overlay renderer for drawing transparent click-through visual
+/// feedback (such as target highlight circles before clicking).
+///
+/// On compositors without `zwlr_layer_shell_v1` (such as GNOME Mutter), implementations
+/// degrade gracefully to [`NoopOverlay`] (`is_degraded() == true`) rather than failing
+/// session startup.
+pub trait OverlayRenderer: Send + Sync {
+    /// Draw a target highlight circle at the given normalized `[0, 1000]` screen coordinate
+    /// with an optional short text label.
+    fn draw_target_circle(&self, coord: NormalizedCoord, label: Option<&str>) -> OsResult<()>;
+
+    /// Clear all currently displayed overlay target highlights.
+    fn clear(&self) -> OsResult<()>;
+
+    /// Returns `true` when the overlay is running in degraded/no-op mode
+    /// (e.g., on GNOME Mutter where `zwlr_layer_shell_v1` is unavailable).
+    fn is_degraded(&self) -> bool {
+        false
+    }
+}
+
+/// Graceful fallback [`OverlayRenderer`] used on compositors that lack
+/// `zwlr_layer_shell_v1` (such as GNOME Mutter) or in headless sessions.
+#[derive(Debug, Default, Clone)]
+pub struct NoopOverlay {
+    reason: Option<String>,
+}
+
+impl NoopOverlay {
+    pub fn new() -> Self {
+        Self { reason: None }
+    }
+
+    pub fn with_reason(reason: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+}
+
+impl OverlayRenderer for NoopOverlay {
+    fn draw_target_circle(&self, _coord: NormalizedCoord, _label: Option<&str>) -> OsResult<()> {
+        Ok(())
+    }
+
+    fn clear(&self) -> OsResult<()> {
+        Ok(())
+    }
+
+    fn is_degraded(&self) -> bool {
+        true
+    }
+}
+
+/// Headless in-memory [`OverlayRenderer`] for deterministic unit and integration tests.
+/// Records all drawn target circles and clear invocations.
+#[derive(Debug, Default)]
+pub struct MockOverlayRenderer {
+    targets: Mutex<Vec<OverlayTarget>>,
+    active_targets: Mutex<Vec<OverlayTarget>>,
+    clear_count: AtomicUsize,
+}
+
+impl MockOverlayRenderer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// All target circles ever drawn (historical log preserved across `clear()`).
+    pub fn recorded_targets(&self) -> Vec<OverlayTarget> {
+        self.targets
+            .lock()
+            .expect("mock overlay targets lock poisoned")
+            .clone()
+    }
+
+    /// Currently visible target circles (emptied by `clear()`).
+    pub fn active_targets(&self) -> Vec<OverlayTarget> {
+        self.active_targets
+            .lock()
+            .expect("mock overlay active_targets lock poisoned")
+            .clone()
+    }
+
+    /// Number of times `clear()` has been called.
+    pub fn clear_count(&self) -> usize {
+        self.clear_count.load(Ordering::SeqCst)
+    }
+}
+
+impl OverlayRenderer for MockOverlayRenderer {
+    fn draw_target_circle(&self, coord: NormalizedCoord, label: Option<&str>) -> OsResult<()> {
+        let target = OverlayTarget {
+            coord,
+            label: label.map(ToOwned::to_owned),
+        };
+        self.targets
+            .lock()
+            .expect("mock overlay targets lock poisoned")
+            .push(target.clone());
+        self.active_targets
+            .lock()
+            .expect("mock overlay active_targets lock poisoned")
+            .push(target);
+        Ok(())
+    }
+
+    fn clear(&self) -> OsResult<()> {
+        self.active_targets
+            .lock()
+            .expect("mock overlay active_targets lock poisoned")
+            .clear();
+        self.clear_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn is_degraded(&self) -> bool {
+        false
+    }
+}

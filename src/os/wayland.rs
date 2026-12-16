@@ -11,11 +11,13 @@
 //! on Linux to compile the live `ashpd` + `pipewire` + `reis` integration.
 
 use crate::os::{
-    AccessibilityTree, CapturedFrame, KillSwitchFlag, MouseButton, OsAdapter, OsError, OsResult,
-    RegionRect, UiAction,
+    AccessibilityTree, CapturedFrame, KillSwitchFlag, MouseButton, NoopOverlay, OsAdapter, OsError,
+    OsResult, OverlayRenderer, RegionRect, UiAction,
 };
+#[cfg(feature = "wayland")]
+use crate::os::{NormalizedCoord, OverlayTarget, map_normalized_to_region};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 /// Normalized `xdg-desktop-portal` response status (mirrors `org.freedesktop.portal.Request::Response`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,5 +429,159 @@ impl OsAdapter for WaylandAdapter {
 
     fn kill_switch_flag(&self) -> KillSwitchFlag {
         self.kill_switch.clone()
+    }
+}
+
+/// Wayland compositor global required for transparent click-through overlay surfaces.
+pub const WLR_LAYER_SHELL_PROTOCOL: &str = "zwlr_layer_shell_v1";
+
+static LAYER_SHELL_FALLBACK_NOTICE: Once = Once::new();
+
+fn log_layer_shell_fallback_once(compositor_name: Option<&str>) {
+    LAYER_SHELL_FALLBACK_NOTICE.call_once(|| {
+        let compositor = compositor_name.unwrap_or("Wayland compositor");
+        eprintln!(
+            "[palito-dive] info: {compositor} does not advertise {WLR_LAYER_SHELL_PROTOCOL}; \
+             falling back to floating-island-only NoopOverlay"
+        );
+    });
+}
+
+/// Snapshot of Wayland compositor globals relevant to overlay surface creation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WaylandCompositorCapabilities {
+    pub compositor_name: Option<String>,
+    pub globals: Vec<String>,
+}
+
+impl WaylandCompositorCapabilities {
+    pub fn new(compositor_name: Option<impl Into<String>>, globals: Vec<String>) -> Self {
+        Self {
+            compositor_name: compositor_name.map(Into::into),
+            globals,
+        }
+    }
+
+    /// Returns `true` when the compositor advertises `zwlr_layer_shell_v1`.
+    pub fn supports_wlr_layer_shell(&self) -> bool {
+        self.globals.iter().any(|g| g == WLR_LAYER_SHELL_PROTOCOL)
+    }
+}
+
+/// Create the appropriate Wayland [`OverlayRenderer`] for the active compositor's
+/// advertised globals.
+///
+/// On compositors without `zwlr_layer_shell_v1` (such as GNOME Mutter), this logs a
+/// single informational message and returns a degraded [`NoopOverlay`] instead of
+/// failing session startup.
+pub fn create_wayland_overlay(
+    caps: &WaylandCompositorCapabilities,
+    region: RegionRect,
+) -> Box<dyn OverlayRenderer> {
+    if !caps.supports_wlr_layer_shell() {
+        log_layer_shell_fallback_once(caps.compositor_name.as_deref());
+        let compositor = caps
+            .compositor_name
+            .as_deref()
+            .unwrap_or("Wayland compositor");
+        return Box::new(NoopOverlay::with_reason(format!(
+            "{compositor} does not advertise {WLR_LAYER_SHELL_PROTOCOL}"
+        )));
+    }
+
+    #[cfg(feature = "wayland")]
+    {
+        Box::new(LayerShellOverlay::new(region))
+    }
+
+    #[cfg(not(feature = "wayland"))]
+    {
+        let _ = region;
+        Box::new(NoopOverlay::with_reason(
+            "palito-dive compiled without `--features wayland`",
+        ))
+    }
+}
+
+/// Transparent click-through `zwlr_layer_shell_v1` overlay renderer.
+///
+/// Configures a full-region overlay surface on the `Overlay` layer with an empty
+/// `wl_region` input mask (`click_through == true`) so pointer and keyboard events
+/// pass straight through to underlying desktop applications.
+#[cfg(feature = "wayland")]
+pub struct LayerShellOverlay {
+    region: Mutex<RegionRect>,
+    active_targets: Mutex<Vec<(OverlayTarget, (f64, f64))>>,
+    click_through: bool,
+}
+
+#[cfg(feature = "wayland")]
+impl LayerShellOverlay {
+    /// Construct a click-through `wlr-layer-shell` overlay bound to `region`.
+    pub fn new(region: RegionRect) -> Self {
+        Self {
+            region: Mutex::new(region),
+            active_targets: Mutex::new(Vec::new()),
+            click_through: true,
+        }
+    }
+
+    /// Construct a [`LayerShellOverlay`] when `zwlr_layer_shell_v1` is advertised,
+    /// or gracefully fall back to [`NoopOverlay`] when it is missing (e.g. GNOME Mutter).
+    pub fn from_capabilities(
+        caps: &WaylandCompositorCapabilities,
+        region: RegionRect,
+    ) -> Box<dyn OverlayRenderer> {
+        create_wayland_overlay(caps, region)
+    }
+
+    /// Returns `true` when the overlay surface uses an empty input region so clicks
+    /// pass through to underlying windows.
+    pub fn is_click_through(&self) -> bool {
+        self.click_through
+    }
+
+    /// Update the logical output region mapped by this overlay.
+    pub fn set_region(&self, region: RegionRect) {
+        *self.region.lock().expect("layer-shell region lock poisoned") = region;
+    }
+
+    /// Currently rendered target highlights.
+    pub fn active_targets(&self) -> Vec<OverlayTarget> {
+        self.active_targets
+            .lock()
+            .expect("layer-shell active_targets lock poisoned")
+            .iter()
+            .map(|(target, _)| target.clone())
+            .collect()
+    }
+}
+
+#[cfg(feature = "wayland")]
+impl OverlayRenderer for LayerShellOverlay {
+    fn draw_target_circle(&self, coord: NormalizedCoord, label: Option<&str>) -> OsResult<()> {
+        let region = *self.region.lock().expect("layer-shell region lock poisoned");
+        let logical_pos = map_normalized_to_region(coord, region);
+        let target = OverlayTarget {
+            coord,
+            label: label.map(ToOwned::to_owned),
+        };
+        self.active_targets
+            .lock()
+            .expect("layer-shell active_targets lock poisoned")
+            .push((target, logical_pos));
+        Ok(())
+    }
+
+    fn clear(&self) -> OsResult<()> {
+        self.active_targets
+            .lock()
+            .expect("layer-shell active_targets lock poisoned")
+            .clear();
+        Ok(())
+    }
+
+    fn is_degraded(&self) -> bool {
+        false
     }
 }

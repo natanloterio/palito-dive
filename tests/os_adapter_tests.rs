@@ -1,9 +1,12 @@
 use palito_dive::os::wayland::{
-    FloatingIslandHandle, PortalResponseKind, WaylandInputTracker, map_portal_response,
+    FloatingIslandHandle, PortalResponseKind, WLR_LAYER_SHELL_PROTOCOL,
+    WaylandCompositorCapabilities, WaylandInputTracker, create_wayland_overlay,
+    map_portal_response,
 };
 use palito_dive::os::{
-    CapturedFrame, KillSwitchFlag, MockOsAdapter, MouseButton, NormalizedCoord, OsAdapter, OsError,
-    RegionRect, UiAction, map_normalized_to_region,
+    CapturedFrame, KillSwitchFlag, MockOsAdapter, MockOverlayRenderer, MouseButton, NoopOverlay,
+    NormalizedCoord, OsAdapter, OsError, OverlayRenderer, OverlayTarget, RegionRect, UiAction,
+    map_normalized_to_region,
 };
 
 #[test]
@@ -170,4 +173,152 @@ fn test_wayland_input_tracker_flushes_held_buttons_and_keys() {
     assert_eq!(releases.buttons, vec![MouseButton::Left]);
     assert_eq!(releases.keys, vec!["c".to_string(), "Control_L".to_string()]);
     assert!(tracker.is_empty());
+}
+
+#[test]
+fn test_mock_overlay_renderer_records_target_circles_and_clears() {
+    let overlay = MockOverlayRenderer::new();
+    let renderer: &dyn OverlayRenderer = &overlay;
+
+    assert!(!renderer.is_degraded());
+
+    let c1 = NormalizedCoord::new(250, 750).unwrap();
+    let c2 = NormalizedCoord::new(500, 500).unwrap();
+    renderer.draw_target_circle(c1, Some("Submit")).unwrap();
+    renderer.draw_target_circle(c2, None).unwrap();
+
+    let expected = vec![
+        OverlayTarget {
+            coord: c1,
+            label: Some("Submit".to_string()),
+        },
+        OverlayTarget {
+            coord: c2,
+            label: None,
+        },
+    ];
+    assert_eq!(overlay.recorded_targets(), expected);
+    assert_eq!(overlay.active_targets(), expected);
+    assert_eq!(overlay.clear_count(), 0);
+
+    renderer.clear().unwrap();
+    assert_eq!(overlay.clear_count(), 1);
+    assert!(overlay.active_targets().is_empty());
+    // Historical log remains intact after clear()
+    assert_eq!(overlay.recorded_targets(), expected);
+}
+
+#[test]
+fn test_noop_overlay_is_degraded_and_succeeds_without_panicking() {
+    let noop = NoopOverlay::with_reason("GNOME Mutter lacks zwlr_layer_shell_v1");
+    let renderer: &dyn OverlayRenderer = &noop;
+
+    assert!(renderer.is_degraded());
+    assert_eq!(
+        noop.reason(),
+        Some("GNOME Mutter lacks zwlr_layer_shell_v1")
+    );
+    renderer
+        .draw_target_circle(NormalizedCoord::new(500, 500).unwrap(), Some("Click"))
+        .unwrap();
+    renderer.clear().unwrap();
+}
+
+#[test]
+fn test_wayland_overlay_falls_back_to_noop_on_gnome_mutter() {
+    let gnome_mutter_caps = WaylandCompositorCapabilities::new(
+        Some("GNOME Mutter"),
+        vec![
+            "wl_compositor".to_string(),
+            "wl_shm".to_string(),
+            "xdg_wm_base".to_string(),
+        ],
+    );
+    assert!(!gnome_mutter_caps.supports_wlr_layer_shell());
+
+    let region = RegionRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+        scale: 1.0,
+    };
+
+    let overlay = create_wayland_overlay(&gnome_mutter_caps, region);
+    assert!(
+        overlay.is_degraded(),
+        "GNOME Mutter without zwlr_layer_shell_v1 must gracefully degrade to NoopOverlay"
+    );
+    overlay
+        .draw_target_circle(NormalizedCoord::new(400, 300).unwrap(), Some("Target"))
+        .unwrap();
+    overlay.clear().unwrap();
+}
+
+#[test]
+fn test_wayland_compositor_capabilities_detects_wlr_layer_shell() {
+    let wlroots_caps = WaylandCompositorCapabilities::new(
+        Some("Hyprland"),
+        vec![
+            "wl_compositor".to_string(),
+            WLR_LAYER_SHELL_PROTOCOL.to_string(),
+        ],
+    );
+    assert!(wlroots_caps.supports_wlr_layer_shell());
+
+    let region = RegionRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+        scale: 1.0,
+    };
+    let overlay = create_wayland_overlay(&wlroots_caps, region);
+
+    #[cfg(feature = "wayland")]
+    assert!(
+        !overlay.is_degraded(),
+        "compositor advertising zwlr_layer_shell_v1 with wayland feature enabled should not be degraded"
+    );
+    #[cfg(not(feature = "wayland"))]
+    assert!(
+        overlay.is_degraded(),
+        "without --features wayland, overlay gracefully falls back to NoopOverlay"
+    );
+
+    overlay
+        .draw_target_circle(NormalizedCoord::new(100, 200).unwrap(), None)
+        .unwrap();
+    overlay.clear().unwrap();
+}
+
+#[cfg(feature = "wayland")]
+#[test]
+fn test_layer_shell_overlay_click_through_and_fallback() {
+    use palito_dive::os::wayland::LayerShellOverlay;
+
+    let region = RegionRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+        scale: 1.0,
+    };
+
+    let overlay = LayerShellOverlay::new(region);
+    assert!(overlay.is_click_through());
+    assert!(!overlay.is_degraded());
+
+    let coord = NormalizedCoord::new(500, 500).unwrap();
+    overlay.draw_target_circle(coord, Some("OK")).unwrap();
+    assert_eq!(overlay.active_targets().len(), 1);
+    overlay.clear().unwrap();
+    assert!(overlay.active_targets().is_empty());
+
+    let gnome_caps = WaylandCompositorCapabilities::new(
+        Some("GNOME Mutter"),
+        vec!["wl_compositor".to_string(), "xdg_wm_base".to_string()],
+    );
+    let fallback = LayerShellOverlay::from_capabilities(&gnome_caps, region);
+    assert!(fallback.is_degraded());
 }
