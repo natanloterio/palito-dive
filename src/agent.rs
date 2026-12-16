@@ -427,7 +427,7 @@ pub enum SessionStopReason {
 }
 
 /// Summary returned by [`DiveSession::run_instruction`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionReport {
     pub stop_reason: SessionStopReason,
     pub steps_executed: usize,
@@ -630,9 +630,24 @@ impl DiveSession {
         self
     }
 
+    /// Access the underlying [`OsAdapter`] (e.g., for immediate barge-in input flushing).
+    pub fn os(&self) -> &Arc<dyn OsAdapter> {
+        &self.os
+    }
+
     /// Execute a natural-language desktop instruction until completion, max steps,
     /// or immediate Kill Switch cancellation.
     pub fn run_instruction(&self, instruction: &str) -> AgentResult<SessionReport> {
+        self.run_instruction_with_cancel(instruction, CancelFlag::new())
+    }
+
+    /// Execute a natural-language desktop instruction until completion, max steps,
+    /// Kill Switch cancellation, or external [`CancelFlag`] preemption (e.g., voice barge-in).
+    pub fn run_instruction_with_cancel(
+        &self,
+        instruction: &str,
+        cancel: CancelFlag,
+    ) -> AgentResult<SessionReport> {
         let recorder = match &self.config.record_dir {
             Some(dir) => Some(TrajectoryRecorder::new(dir)?),
             None => None,
@@ -640,7 +655,6 @@ impl DiveSession {
         let trajectory_path = recorder.as_ref().map(|r| r.path().to_path_buf());
 
         let kill_switch = self.os.kill_switch_flag();
-        let cancel = CancelFlag::new();
         let mut history = Vec::new();
 
         for step in 0..self.config.max_steps {
