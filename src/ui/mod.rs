@@ -7,6 +7,7 @@
 use crate::os::KillSwitchFlag;
 use palito::manager::CancelFlag;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 /// Immutable point-in-time snapshot rendered by the Floating Island pill.
@@ -36,10 +37,12 @@ impl Default for IslandSnapshot {
 #[derive(Debug, Clone)]
 pub struct IslandSharedState {
     snapshot: Arc<Mutex<IslandSnapshot>>,
-    cancel: CancelFlag,
+    cancel: Arc<Mutex<CancelFlag>>,
     kill_switch: Option<KillSwitchFlag>,
     mic_muted: Arc<AtomicBool>,
     should_close: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
+    command_tx: Arc<Mutex<Option<Sender<String>>>>,
 }
 
 impl IslandSharedState {
@@ -47,10 +50,12 @@ impl IslandSharedState {
     pub fn new(cancel: CancelFlag) -> Self {
         Self {
             snapshot: Arc::new(Mutex::new(IslandSnapshot::default())),
-            cancel,
+            cancel: Arc::new(Mutex::new(cancel)),
             kill_switch: None,
             mic_muted: Arc::new(AtomicBool::new(false)),
             should_close: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicBool::new(false)),
+            command_tx: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -70,7 +75,70 @@ impl IslandSharedState {
 
     /// Access the underlying [`CancelFlag`].
     pub fn cancel_flag(&self) -> CancelFlag {
-        self.cancel.clone()
+        self.cancel
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| CancelFlag::new())
+    }
+
+    /// Replace the active [`CancelFlag`] with a fresh uncancelled flag and reset any
+    /// attached [`KillSwitchFlag`]. Returns the fresh [`CancelFlag`].
+    pub fn reset_cancel(&self) -> CancelFlag {
+        let fresh = CancelFlag::new();
+        if let Ok(mut guard) = self.cancel.lock() {
+            *guard = fresh.clone();
+        }
+        if let Some(ks) = &self.kill_switch {
+            ks.reset();
+        }
+        fresh
+    }
+
+    /// Attach a channel sender for interactive command submissions from the Floating Island.
+    pub fn attach_command_sender(&self, tx: Sender<String>) {
+        if let Ok(mut guard) = self.command_tx.lock() {
+            *guard = Some(tx);
+        }
+    }
+
+    /// Detach and drop the interactive command sender (closing the receiver channel).
+    pub fn clear_command_sender(&self) {
+        if let Ok(mut guard) = self.command_tx.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Returns `true` when an interactive command sender is attached.
+    pub fn has_command_sender(&self) -> bool {
+        self.command_tx
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Submit a non-empty command string to the attached interactive worker channel.
+    /// Returns `true` if the command was delivered cleanly.
+    pub fn submit_command(&self, cmd: String) -> bool {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Ok(guard) = self.command_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                return tx.send(trimmed.to_string()).is_ok();
+            }
+        }
+        false
+    }
+
+    /// Returns `true` while an instruction or active session is executing.
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    /// Mark whether an instruction is currently executing.
+    pub fn set_busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::SeqCst);
     }
 
     /// Update the live status line shown on the Floating Island.
@@ -130,7 +198,7 @@ impl IslandSharedState {
     /// Trigger the emergency Kill Switch: cancels [`CancelFlag`] (and any attached
     /// [`KillSwitchFlag`]) immediately and updates the status label.
     pub fn trigger_kill_switch(&self) {
-        self.cancel.cancel();
+        self.cancel_flag().cancel();
         if let Some(ks) = &self.kill_switch {
             ks.cancel();
         }
@@ -143,7 +211,7 @@ impl IslandSharedState {
 
     /// Returns `true` if cancellation has been triggered.
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
+        self.cancel_flag().is_cancelled()
             || self
                 .kill_switch
                 .as_ref()
@@ -173,8 +241,8 @@ pub fn run_floating_island_window(state: IslandSharedState) -> Result<(), String
             .with_decorations(false)
             .with_transparent(true)
             .with_window_level(egui::WindowLevel::AlwaysOnTop)
-            .with_inner_size([420.0, 56.0])
-            .with_min_inner_size([360.0, 48.0])
+            .with_inner_size([560.0, 64.0])
+            .with_min_inner_size([500.0, 56.0])
             .with_resizable(false),
         ..Default::default()
     };
@@ -184,7 +252,10 @@ pub fn run_floating_island_window(state: IslandSharedState) -> Result<(), String
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(FloatingIslandApp { state }))
+            Ok(Box::new(FloatingIslandApp {
+                state,
+                input_text: String::new(),
+            }))
         }),
     )
     .map_err(|err| format!("Floating Island window failed: {err}"))
@@ -193,6 +264,7 @@ pub fn run_floating_island_window(state: IslandSharedState) -> Result<(), String
 #[cfg(feature = "gui")]
 struct FloatingIslandApp {
     state: IslandSharedState,
+    input_text: String,
 }
 
 #[cfg(feature = "gui")]
@@ -217,6 +289,8 @@ impl eframe::App for FloatingIslandApp {
         let snap = self.state.snapshot();
         let muted = self.state.is_mic_muted();
         let cancelled = self.state.is_cancelled();
+        let busy = self.state.is_busy();
+        let interactive = self.state.has_command_sender();
 
         let pill_frame = egui::Frame::none()
             .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 242))
@@ -228,8 +302,8 @@ impl eframe::App for FloatingIslandApp {
                     Color32::from_rgba_unmultiplied(255, 255, 255, 36)
                 },
             ))
-            .rounding(Rounding::same(28.0))
-            .inner_margin(egui::Margin::symmetric(14.0, 8.0));
+            .rounding(Rounding::same(30.0))
+            .inner_margin(egui::Margin::symmetric(12.0, 8.0));
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
@@ -245,9 +319,9 @@ impl eframe::App for FloatingIslandApp {
                 }
 
                 pill_frame.show(ui, |ui| {
-                    ui.set_min_size(Vec2::new(392.0, 38.0));
+                    ui.set_min_size(Vec2::new(536.0, 44.0));
                     ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
                         // Privacy indicator dot (red when recording screen/mic, green when idle,
                         // pulsing subtly while active).
@@ -284,18 +358,57 @@ impl eframe::App for FloatingIslandApp {
                                 ui.label(
                                     RichText::new("palito-dive")
                                         .strong()
-                                        .size(11.5)
+                                        .size(11.0)
                                         .color(Color32::from_rgb(235, 240, 248)),
                                 );
                             });
 
+                        // Compact single-line command input + "Go" button
+                        let can_input = interactive && !busy;
+                        let input_resp = ui.add_enabled(
+                            can_input,
+                            egui::TextEdit::singleline(&mut self.input_text)
+                                .hint_text("Type a command...")
+                                .desired_width(148.0),
+                        );
+                        let enter_pressed = can_input
+                            && input_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                        let go_btn = egui::Button::new(
+                            RichText::new("Go")
+                                .strong()
+                                .size(11.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(if can_input && !self.input_text.trim().is_empty() {
+                            Color32::from_rgb(37, 99, 235)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                        })
+                        .rounding(Rounding::same(12.0))
+                        .min_size(Vec2::new(32.0, 26.0));
+
+                        let go_clicked = ui
+                            .add_enabled(can_input && !self.input_text.trim().is_empty(), go_btn)
+                            .clicked();
+
+                        if (enter_pressed || go_clicked) && !self.input_text.trim().is_empty() {
+                            let cmd = self.input_text.trim().to_string();
+                            if self.state.submit_command(cmd) {
+                                self.input_text.clear();
+                            }
+                        }
+
                         // Right-aligned action buttons first so status text uses remaining width.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // Prominent red KILL SWITCH button
+                            // Prominent red KILL SWITCH button:
+                            // - when busy: cancels active instruction via CancelFlag
+                            // - when idle: closes the Floating Island cleanly
                             let kill_btn = egui::Button::new(
                                 RichText::new("KILL SWITCH")
                                     .strong()
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(Color32::WHITE),
                             )
                             .fill(if cancelled {
@@ -304,17 +417,22 @@ impl eframe::App for FloatingIslandApp {
                                 Color32::from_rgb(220, 38, 38)
                             })
                             .rounding(Rounding::same(14.0))
-                            .min_size(Vec2::new(88.0, 28.0));
+                            .min_size(Vec2::new(82.0, 26.0));
 
                             if ui.add(kill_btn).clicked() {
-                                self.state.trigger_kill_switch();
+                                if busy {
+                                    self.state.trigger_kill_switch();
+                                } else {
+                                    self.state.request_close();
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
                             }
 
                             // Clickable Mic Mute toggle button
                             let mic_label = if muted { "Mic: OFF" } else { "Mic: ON" };
                             let mic_btn = egui::Button::new(
                                 RichText::new(mic_label)
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(if muted {
                                         Color32::from_rgb(248, 113, 113)
                                     } else {
@@ -327,7 +445,7 @@ impl eframe::App for FloatingIslandApp {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 22)
                             })
                             .rounding(Rounding::same(14.0))
-                            .min_size(Vec2::new(62.0, 28.0));
+                            .min_size(Vec2::new(56.0, 26.0));
 
                             if ui.add(mic_btn).clicked() {
                                 self.state.toggle_mic_muted();
@@ -337,15 +455,16 @@ impl eframe::App for FloatingIslandApp {
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    let status_text = if snap.step_count > 0 {
-                                        format!("#{} {}", snap.step_count, snap.status)
+                                    let status_text = if snap.step_count > 0 && snap.status != "Ready"
+                                    {
+                                        format!("Step {}: {}", snap.step_count, snap.status)
                                     } else {
                                         snap.status
                                     };
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(status_text)
-                                                .size(11.5)
+                                                .size(11.0)
                                                 .color(Color32::from_rgb(203, 213, 225)),
                                         )
                                         .truncate(),

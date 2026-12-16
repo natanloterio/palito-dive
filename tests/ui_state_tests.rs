@@ -75,3 +75,48 @@ fn island_request_close_sets_should_close_flag() {
     state.request_close();
     assert!(state.should_close());
 }
+
+#[test]
+fn island_command_sender_delivers_commands_and_tracks_busy_state() {
+    let cancel = CancelFlag::new();
+    let os_kill_switch = KillSwitchFlag::new();
+    let state = IslandSharedState::new(cancel).with_kill_switch(os_kill_switch.clone());
+
+    assert!(!state.has_command_sender());
+    assert!(!state.is_busy());
+    assert!(!state.submit_command("open terminal".to_string()));
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    state.attach_command_sender(tx);
+    assert!(state.has_command_sender());
+
+    // Whitespace-only commands are ignored.
+    assert!(!state.submit_command("   ".to_string()));
+
+    // Non-empty commands are trimmed and delivered cleanly.
+    assert!(state.submit_command("  open firefox  ".to_string()));
+    assert!(state.submit_command("focus editor".to_string()));
+    assert_eq!(rx.recv().unwrap(), "open firefox");
+    assert_eq!(rx.recv().unwrap(), "focus editor");
+
+    // Busy state and cancel reset cycle cleanly between instructions.
+    state.set_busy(true);
+    assert!(state.is_busy());
+    state.trigger_kill_switch();
+    assert!(state.is_cancelled());
+    assert!(os_kill_switch.is_cancelled());
+
+    let fresh_cancel = state.reset_cancel();
+    assert!(!fresh_cancel.is_cancelled());
+    assert!(!state.is_cancelled());
+    assert!(!os_kill_switch.is_cancelled());
+
+    state.set_busy(false);
+    assert!(!state.is_busy());
+
+    // Clearing the sender closes the channel cleanly.
+    state.clear_command_sender();
+    assert!(!state.has_command_sender());
+    assert!(!state.submit_command("after close".to_string()));
+    assert!(rx.recv().is_err());
+}

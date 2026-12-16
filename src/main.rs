@@ -142,12 +142,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
     ));
 
+    let cli_instruction = cli.instruction.filter(|s| !s.trim().is_empty());
+
+    #[cfg(feature = "gui")]
+    if !cli.no_gui && !cli.voice && cli_instruction.is_none() {
+        return run_interactive_floating_island(session, cli.mic_muted);
+    }
+
     let instruction = if cli.voice {
-        cli.instruction.filter(|s| !s.trim().is_empty())
+        cli_instruction
     } else {
-        match cli.instruction {
-            Some(text) if !text.trim().is_empty() => Some(text),
-            _ => {
+        match cli_instruction {
+            Some(text) => Some(text),
+            None => {
                 let mut buf = String::new();
                 io::stdin().read_to_string(&mut buf)?;
                 let trimmed = buf.trim().to_string();
@@ -167,6 +174,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     island.set_mic_muted(cli.mic_muted);
     island.set_recording_screen(true);
     island.set_mic_active(cli.voice && !cli.mic_muted);
+    island.set_busy(true);
     island.set_status(if cli.voice {
         "Listening..."
     } else {
@@ -191,6 +199,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     instruction,
                     worker_island.clone(),
                 );
+                worker_island.set_busy(false);
                 worker_island.request_close();
                 res
             })?;
@@ -215,6 +224,74 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         instruction,
         island,
     )?;
+    Ok(())
+}
+
+#[cfg(feature = "gui")]
+fn run_interactive_floating_island(
+    session: Arc<DiveSession>,
+    mic_muted: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let island = IslandSharedState::new(CancelFlag::new())
+        .with_kill_switch(session.os().kill_switch_flag());
+    island.set_mic_muted(mic_muted);
+    island.set_recording_screen(false);
+    island.set_mic_active(false);
+    island.set_busy(false);
+    island.set_status("Ready");
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    island.attach_command_sender(tx);
+
+    let worker_island = island.clone();
+    let worker = std::thread::Builder::new()
+        .name("palito-dive-interactive".to_string())
+        .spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                let cancel = worker_island.reset_cancel();
+                worker_island.set_busy(true);
+                worker_island.set_recording_screen(true);
+                worker_island.set_step(0, "");
+                worker_island.set_status("Running...");
+
+                match session.run_instruction_with_cancel(&cmd, cancel) {
+                    Ok(report) => {
+                        worker_island
+                            .set_step(report.steps_executed, format!("{:?}", report.stop_reason));
+                        println!(
+                            "palito-dive finished: {:?} ({} steps executed)",
+                            report.stop_reason, report.steps_executed
+                        );
+                        if let Some(path) = report.trajectory_path {
+                            println!("trajectory written to: {}", path.display());
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("palito-dive error: {err}");
+                    }
+                }
+
+                worker_island.reset_cancel();
+                worker_island.set_recording_screen(false);
+                worker_island.set_busy(false);
+                worker_island.set_status("Ready");
+            }
+        })?;
+
+    println!(
+        "[palito-dive] Floating Island interactive mode ready. Type a command in the pill or click KILL SWITCH while idle to exit."
+    );
+    let ui_res = palito_dive::ui::run_floating_island_window(island.clone());
+
+    // Close the command channel so the worker thread exits cleanly once idle.
+    island.clear_command_sender();
+    if island.is_busy() {
+        island.trigger_kill_switch();
+    }
+    worker
+        .join()
+        .map_err(|_| "palito-dive interactive worker thread panicked".to_string())?;
+    ui_res?;
     Ok(())
 }
 
