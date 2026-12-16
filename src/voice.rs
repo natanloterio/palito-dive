@@ -9,7 +9,8 @@ use palito::audio::{AudioFrame, SttTranscript, TtsRequest, VadConfig, VadDetecto
 use palito::manager::{CancelFlag, ManagerError, SttClient, TtsClient};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use thiserror::Error;
 
 /// Target sample rate (16 kHz) for local CPU VAD and STT transcription.
@@ -30,6 +31,8 @@ pub enum VoiceError {
     Audio(#[from] palito::Error),
     #[error("microphone capture error: {0}")]
     Microphone(String),
+    #[error("audio playback error: {0}")]
+    Playback(String),
     #[error("TTS client is not configured")]
     TtsUnavailable,
 }
@@ -183,6 +186,64 @@ impl VoiceSpeaker {
             samples_played,
             aborted_by_barge_in: cancel.is_cancelled(),
         })
+    }
+
+    /// Streams PCM [`AudioFrame`] chunks for `text` into an [`AudioOutputSink`], resampling
+    /// and channel-adapting to the sink's native format and immediately aborting (`<10 ms`)
+    /// if a voice barge-in cancels the active TTS [`CancelFlag`].
+    pub fn speak_to_sink<S: AudioOutputSink + ?Sized>(
+        &self,
+        text: &str,
+        sink: &mut S,
+    ) -> VoiceResult<TtsPlaybackReport> {
+        let tts = self.tts.as_ref().ok_or(VoiceError::TtsUnavailable)?;
+        let cancel = CancelFlag::new();
+        {
+            let mut slot = self
+                .active_tts_cancel
+                .lock()
+                .expect("active_tts_cancel lock poisoned");
+            if let Some(prev) = slot.replace(cancel.clone()) {
+                prev.cancel();
+            }
+        }
+        let _guard = ActiveCancelGuard {
+            slot: Arc::clone(&self.active_tts_cancel),
+        };
+
+        let request = TtsRequest {
+            text: text.to_string(),
+            voice: self.tts_voice.clone(),
+            speed: self.tts_speed,
+        };
+        play_tts_stream_to_sink(tts, request, cancel, sink)
+    }
+
+    /// Streams PCM [`AudioFrame`] chunks for `text` directly to the system default `cpal`
+    /// audio output device, aborting immediately (`<10 ms`) on barge-in.
+    #[cfg(feature = "mic")]
+    pub fn speak_live(&self, text: &str) -> VoiceResult<TtsPlaybackReport> {
+        let tts = self.tts.as_ref().ok_or(VoiceError::TtsUnavailable)?;
+        let cancel = CancelFlag::new();
+        {
+            let mut slot = self
+                .active_tts_cancel
+                .lock()
+                .expect("active_tts_cancel lock poisoned");
+            if let Some(prev) = slot.replace(cancel.clone()) {
+                prev.cancel();
+            }
+        }
+        let _guard = ActiveCancelGuard {
+            slot: Arc::clone(&self.active_tts_cancel),
+        };
+
+        let request = TtsRequest {
+            text: text.to_string(),
+            voice: self.tts_voice.clone(),
+            speed: self.tts_speed,
+        };
+        play_tts_stream(tts, request, cancel)
     }
 }
 
@@ -739,4 +800,686 @@ where
         cancel,
         worker: Some(worker),
     })
+}
+
+#[inline]
+fn sanitize_pcm_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Stateful linear resampler and channel adapter that converts mono [`AudioFrame`] PCM
+/// (`[-1.0, 1.0]`) into interleaved `f32` PCM matching an [`AudioOutputSink`]'s native
+/// sample rate and channel count.
+#[derive(Debug, Clone)]
+pub struct OutputPcmAdapter {
+    target_sample_rate: u32,
+    target_channels: usize,
+    last_src_rate: Option<u32>,
+    ratio: f64,
+    src_pos: f64,
+    mono_buf: Vec<f32>,
+}
+
+impl OutputPcmAdapter {
+    /// Create an adapter targeting `target_sample_rate` Hz and `target_channels` interleaved channels.
+    pub fn new(target_sample_rate: u32, target_channels: u16) -> Self {
+        Self {
+            target_sample_rate: target_sample_rate.max(1),
+            target_channels: (target_channels as usize).max(1),
+            last_src_rate: None,
+            ratio: 1.0,
+            src_pos: 0.0,
+            mono_buf: Vec::new(),
+        }
+    }
+
+    /// Convert a mono [`AudioFrame`] into interleaved `f32` samples clamped to `[-1.0, 1.0]`.
+    pub fn adapt_frame(&mut self, frame: &AudioFrame) -> Vec<f32> {
+        if frame.pcm.is_empty() {
+            return Vec::new();
+        }
+
+        let src_rate = frame.sample_rate_hz.max(1);
+        if self.last_src_rate != Some(src_rate) {
+            self.last_src_rate = Some(src_rate);
+            self.ratio = src_rate as f64 / self.target_sample_rate as f64;
+            self.src_pos = 0.0;
+            self.mono_buf.clear();
+        }
+
+        let channels = self.target_channels;
+        if src_rate == self.target_sample_rate {
+            let mut out = Vec::with_capacity(frame.pcm.len() * channels);
+            for &s in frame.pcm.iter() {
+                let sample = sanitize_pcm_sample(s);
+                for _ in 0..channels {
+                    out.push(sample);
+                }
+            }
+            return out;
+        }
+
+        self.mono_buf
+            .extend(frame.pcm.iter().map(|&s| sanitize_pcm_sample(s)));
+        let len = self.mono_buf.len() as f64;
+        let est_mono = ((len / self.ratio).ceil() as usize).saturating_add(1);
+        let mut out = Vec::with_capacity(est_mono * channels);
+
+        while self.src_pos + 1.0 < len {
+            let idx = self.src_pos as usize;
+            let frac = (self.src_pos - idx as f64) as f32;
+            let s0 = self.mono_buf[idx];
+            let s1 = self.mono_buf[idx + 1];
+            let sample = sanitize_pcm_sample(s0 + (s1 - s0) * frac);
+            for _ in 0..channels {
+                out.push(sample);
+            }
+            self.src_pos += self.ratio;
+        }
+
+        let consumed = (self.src_pos.floor() as usize).min(self.mono_buf.len());
+        if consumed > 0 {
+            self.mono_buf.drain(..consumed);
+            self.src_pos -= consumed as f64;
+        }
+
+        out
+    }
+
+    /// Flush any remaining tail sample held for linear interpolation at end-of-stream.
+    pub fn flush(&mut self) -> Vec<f32> {
+        if self.mono_buf.is_empty() {
+            self.src_pos = 0.0;
+            return Vec::new();
+        }
+
+        let channels = self.target_channels;
+        let len = self.mono_buf.len() as f64;
+        let last_idx = self.mono_buf.len() - 1;
+        let mut out = Vec::new();
+
+        while self.src_pos < len {
+            let idx = (self.src_pos as usize).min(last_idx);
+            let next_idx = (idx + 1).min(last_idx);
+            let frac = (self.src_pos - idx as f64) as f32;
+            let s0 = self.mono_buf[idx];
+            let s1 = self.mono_buf[next_idx];
+            let sample = sanitize_pcm_sample(s0 + (s1 - s0) * frac);
+            for _ in 0..channels {
+                out.push(sample);
+            }
+            self.src_pos += self.ratio;
+        }
+
+        self.mono_buf.clear();
+        self.src_pos = 0.0;
+        out
+    }
+
+    /// Reset internal resampling state.
+    pub fn reset(&mut self) {
+        self.last_src_rate = None;
+        self.ratio = 1.0;
+        self.src_pos = 0.0;
+        self.mono_buf.clear();
+    }
+}
+
+/// Headless abstraction over a PCM audio output sink for TTS playback.
+///
+/// Implementations receive interleaved `f32` PCM samples already adapted to
+/// `sample_rate_hz()` and `channels()` in `[-1.0, 1.0]`, and must support immediate
+/// non-blocking abort (`<10 ms`) when barge-in or cancellation occurs.
+pub trait AudioOutputSink {
+    /// Native output sample rate in Hz (e.g., 48_000).
+    fn sample_rate_hz(&self) -> u32;
+
+    /// Native output channel count (e.g., 1 for mono, 2 for stereo).
+    fn channels(&self) -> u16;
+
+    /// Enqueue interleaved `f32` PCM samples for playback, returning the number of
+    /// interleaved samples accepted. Implementations must return promptly (`<10 ms`)
+    /// and abort if `cancel` is triggered while waiting for buffer space.
+    fn write_interleaved(&mut self, samples: &[f32], cancel: &CancelFlag) -> VoiceResult<usize>;
+
+    /// Immediately stop playback and discard any queued/buffered audio (`<10 ms`).
+    fn abort(&mut self);
+
+    /// Wait for queued samples to finish playing, aborting immediately (`<10 ms`) if
+    /// `cancel` is triggered.
+    fn drain(&mut self, cancel: &CancelFlag) -> VoiceResult<()>;
+}
+
+#[derive(Debug)]
+struct MockAudioOutputState {
+    played_samples: Vec<f32>,
+    chunks_written: usize,
+    aborted: bool,
+    abort_count: usize,
+    drained: bool,
+}
+
+/// Headless, thread-safe mock [`AudioOutputSink`] for unit-testing TTS resampling,
+/// channel adaptation, and `<10 ms` barge-in abort behavior without audio hardware.
+#[derive(Clone, Debug)]
+pub struct MockAudioOutputSink {
+    sample_rate_hz: u32,
+    channels: u16,
+    per_write_delay: Duration,
+    state: Arc<(Mutex<MockAudioOutputState>, Condvar)>,
+}
+
+impl MockAudioOutputSink {
+    /// Create a zero-latency mock sink with the given sample rate and channel count.
+    pub fn new(sample_rate_hz: u32, channels: u16) -> Self {
+        Self::with_write_delay(sample_rate_hz, channels, Duration::ZERO)
+    }
+
+    /// Create a mock sink that paces each `write_interleaved` call by `per_write_delay`
+    /// (checked at 1 ms granularity against `CancelFlag`) to simulate real-time playback.
+    pub fn with_write_delay(
+        sample_rate_hz: u32,
+        channels: u16,
+        per_write_delay: Duration,
+    ) -> Self {
+        Self {
+            sample_rate_hz: sample_rate_hz.max(1),
+            channels: channels.max(1),
+            per_write_delay,
+            state: Arc::new((
+                Mutex::new(MockAudioOutputState {
+                    played_samples: Vec::new(),
+                    chunks_written: 0,
+                    aborted: false,
+                    abort_count: 0,
+                    drained: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    /// Snapshot of all interleaved `f32` samples written to this sink.
+    pub fn played_samples(&self) -> Vec<f32> {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .expect("mock audio sink lock poisoned")
+            .played_samples
+            .clone()
+    }
+
+    /// Number of non-empty `write_interleaved` calls accepted by this sink.
+    pub fn chunks_written(&self) -> usize {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .expect("mock audio sink lock poisoned")
+            .chunks_written
+    }
+
+    /// Returns `true` if `abort()` was called on this sink.
+    pub fn is_aborted(&self) -> bool {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .expect("mock audio sink lock poisoned")
+            .aborted
+    }
+
+    /// Number of times `abort()` was invoked on this sink.
+    pub fn abort_count(&self) -> usize {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .expect("mock audio sink lock poisoned")
+            .abort_count
+    }
+
+    /// Returns `true` if `drain()` completed without cancellation.
+    pub fn is_drained(&self) -> bool {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .expect("mock audio sink lock poisoned")
+            .drained
+    }
+
+    /// Block until at least one chunk has been written to this sink or `timeout` elapses.
+    pub fn wait_until_playing(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.state;
+        let guard = lock.lock().expect("mock audio sink lock poisoned");
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |s| s.chunks_written == 0 && !s.aborted)
+            .expect("mock audio sink condvar wait poisoned");
+        guard.chunks_written > 0
+    }
+}
+
+impl AudioOutputSink for MockAudioOutputSink {
+    fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn write_interleaved(&mut self, samples: &[f32], cancel: &CancelFlag) -> VoiceResult<usize> {
+        if cancel.is_cancelled() {
+            self.abort();
+            return Ok(0);
+        }
+        if samples.is_empty() {
+            return Ok(0);
+        }
+
+        {
+            let (lock, cvar) = &*self.state;
+            let mut st = lock.lock().expect("mock audio sink lock poisoned");
+            st.played_samples.extend_from_slice(samples);
+            st.chunks_written += 1;
+            cvar.notify_all();
+        }
+
+        if !self.per_write_delay.is_zero() {
+            let total_ms = self.per_write_delay.as_millis().max(1) as u64;
+            for _ in 0..total_ms {
+                if cancel.is_cancelled() {
+                    self.abort();
+                    return Ok(samples.len());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        Ok(samples.len())
+    }
+
+    fn abort(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().expect("mock audio sink lock poisoned");
+        st.aborted = true;
+        st.abort_count += 1;
+        cvar.notify_all();
+    }
+
+    fn drain(&mut self, cancel: &CancelFlag) -> VoiceResult<()> {
+        if cancel.is_cancelled() {
+            self.abort();
+            return Ok(());
+        }
+        let (lock, _) = &*self.state;
+        let mut st = lock.lock().expect("mock audio sink lock poisoned");
+        st.drained = true;
+        Ok(())
+    }
+}
+
+/// Synthesizes `request` via `tts` and streams resampled, channel-adapted PCM into `sink`,
+/// immediately aborting playback (`<10 ms`) if `cancel` is triggered.
+pub fn play_tts_stream_to_sink<S: AudioOutputSink + ?Sized>(
+    tts: &TtsClient,
+    request: TtsRequest,
+    cancel: CancelFlag,
+    sink: &mut S,
+) -> VoiceResult<TtsPlaybackReport> {
+    if cancel.is_cancelled() {
+        sink.abort();
+        return Ok(TtsPlaybackReport {
+            chunks_played: 0,
+            samples_played: 0,
+            aborted_by_barge_in: true,
+        });
+    }
+
+    let mut stream = match tts.synthesize_stream(request, cancel.clone()) {
+        Ok(stream) => stream,
+        Err(ManagerError::Cancelled) => {
+            sink.abort();
+            return Ok(TtsPlaybackReport {
+                chunks_played: 0,
+                samples_played: 0,
+                aborted_by_barge_in: true,
+            });
+        }
+        Err(err) => return Err(VoiceError::Manager(err)),
+    };
+
+    let mut adapter = OutputPcmAdapter::new(sink.sample_rate_hz(), sink.channels());
+    let mut chunks_played = 0usize;
+    let mut samples_played = 0usize;
+
+    while let Some(item) = stream.next_frame() {
+        match item {
+            Ok(frame) => {
+                if cancel.is_cancelled() {
+                    stream.cancel();
+                    sink.abort();
+                    return Ok(TtsPlaybackReport {
+                        chunks_played,
+                        samples_played,
+                        aborted_by_barge_in: true,
+                    });
+                }
+
+                let adapted = adapter.adapt_frame(&frame);
+                if !adapted.is_empty() {
+                    let written = sink.write_interleaved(&adapted, &cancel)?;
+                    samples_played += written;
+                }
+                chunks_played += 1;
+
+                if cancel.is_cancelled() {
+                    stream.cancel();
+                    sink.abort();
+                    return Ok(TtsPlaybackReport {
+                        chunks_played,
+                        samples_played,
+                        aborted_by_barge_in: true,
+                    });
+                }
+            }
+            Err(palito::Error::Cancelled) => {
+                sink.abort();
+                return Ok(TtsPlaybackReport {
+                    chunks_played,
+                    samples_played,
+                    aborted_by_barge_in: true,
+                });
+            }
+            Err(err) => {
+                sink.abort();
+                return Err(VoiceError::Audio(err));
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        sink.abort();
+        return Ok(TtsPlaybackReport {
+            chunks_played,
+            samples_played,
+            aborted_by_barge_in: true,
+        });
+    }
+
+    let tail = adapter.flush();
+    if !tail.is_empty() {
+        let written = sink.write_interleaved(&tail, &cancel)?;
+        samples_played += written;
+    }
+
+    sink.drain(&cancel)?;
+    let aborted = cancel.is_cancelled();
+    if aborted {
+        sink.abort();
+    }
+
+    Ok(TtsPlaybackReport {
+        chunks_played,
+        samples_played,
+        aborted_by_barge_in: aborted,
+    })
+}
+
+/// Real-time `cpal` audio output sink that opens the system default output device and
+/// plays interleaved `f32` PCM with `<10 ms` barge-in abort latency.
+#[cfg(feature = "mic")]
+struct CpalAudioOutputSink {
+    sample_rate_hz: u32,
+    channels: u16,
+    max_buffer_samples: usize,
+    queue: Arc<Mutex<VecDeque<f32>>>,
+    aborted: Arc<AtomicBool>,
+    stream: cpal::Stream,
+}
+
+#[cfg(feature = "mic")]
+impl CpalAudioOutputSink {
+    fn open_default(cancel: CancelFlag) -> VoiceResult<Self> {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or_else(|| {
+            VoiceError::Playback(
+                "no default audio output device found (check PulseAudio/PipeWire/ALSA output)"
+                    .into(),
+            )
+        })?;
+        let device_name = device.name().unwrap_or_else(|_| "default".to_string());
+        let supported_config = device.default_output_config().map_err(|e| {
+            VoiceError::Playback(format!(
+                "failed to query default output config for '{device_name}': {e}"
+            ))
+        })?;
+
+        let sample_format = supported_config.sample_format();
+        let stream_config: cpal::StreamConfig = supported_config.into();
+        let sample_rate_hz = stream_config.sample_rate.0.max(1);
+        let channels = stream_config.channels.max(1);
+
+        // ~200 ms bounded queue keeps memory small and drain/abort responsive.
+        let max_buffer_samples =
+            ((sample_rate_hz as usize) * (channels as usize) / 5).max(4096);
+        let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
+            max_buffer_samples,
+        )));
+        let aborted = Arc::new(AtomicBool::new(false));
+
+        let err_device = device_name.clone();
+        let err_fn = move |err: cpal::StreamError| {
+            eprintln!("[palito-dive] audio output stream error on '{err_device}': {err}");
+        };
+
+        let cb_queue = Arc::clone(&queue);
+        let cb_aborted = Arc::clone(&aborted);
+        let cb_cancel = cancel;
+
+        let stream = match sample_format {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    if cb_cancel.is_cancelled() || cb_aborted.load(Ordering::Acquire) {
+                        data.fill(0.0);
+                        if let Ok(mut q) = cb_queue.try_lock() {
+                            q.clear();
+                        }
+                        return;
+                    }
+                    if let Ok(mut q) = cb_queue.try_lock() {
+                        for slot in data.iter_mut() {
+                            *slot = q.pop_front().unwrap_or(0.0);
+                        }
+                    } else {
+                        data.fill(0.0);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                    if cb_cancel.is_cancelled() || cb_aborted.load(Ordering::Acquire) {
+                        data.fill(0);
+                        if let Ok(mut q) = cb_queue.try_lock() {
+                            q.clear();
+                        }
+                        return;
+                    }
+                    if let Ok(mut q) = cb_queue.try_lock() {
+                        for slot in data.iter_mut() {
+                            let s = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                            *slot = (s * 32_767.0) as i16;
+                        }
+                    } else {
+                        data.fill(0);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::U16 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                    const SILENCE_U16: u16 = 32_768;
+                    if cb_cancel.is_cancelled() || cb_aborted.load(Ordering::Acquire) {
+                        data.fill(SILENCE_U16);
+                        if let Ok(mut q) = cb_queue.try_lock() {
+                            q.clear();
+                        }
+                        return;
+                    }
+                    if let Ok(mut q) = cb_queue.try_lock() {
+                        for slot in data.iter_mut() {
+                            let s = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                            *slot = ((s * 0.5 + 0.5) * 65_535.0) as u16;
+                        }
+                    } else {
+                        data.fill(SILENCE_U16);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            other => {
+                return Err(VoiceError::Playback(format!(
+                    "unsupported output sample format {other:?} on '{device_name}'"
+                )));
+            }
+        }
+        .map_err(|e| {
+            VoiceError::Playback(format!(
+                "failed to build audio output stream on '{device_name}': {e}"
+            ))
+        })?;
+
+        stream.play().map_err(|e| {
+            VoiceError::Playback(format!(
+                "failed to start audio output stream on '{device_name}': {e}"
+            ))
+        })?;
+
+        Ok(Self {
+            sample_rate_hz,
+            channels,
+            max_buffer_samples,
+            queue,
+            aborted,
+            stream,
+        })
+    }
+}
+
+#[cfg(feature = "mic")]
+impl AudioOutputSink for CpalAudioOutputSink {
+    fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn write_interleaved(&mut self, samples: &[f32], cancel: &CancelFlag) -> VoiceResult<usize> {
+        let mut written = 0usize;
+        while written < samples.len() {
+            if cancel.is_cancelled() || self.aborted.load(Ordering::Acquire) {
+                self.abort();
+                return Ok(written);
+            }
+
+            let pushed = {
+                let mut q = self
+                    .queue
+                    .lock()
+                    .expect("cpal audio output queue lock poisoned");
+                let free = self.max_buffer_samples.saturating_sub(q.len());
+                let to_push = free.min(samples.len() - written);
+                q.extend(samples[written..written + to_push].iter().copied());
+                to_push
+            };
+
+            if pushed > 0 {
+                written += pushed;
+            } else {
+                // 2 ms poll keeps barge-in abort latency well under 10 ms.
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(written)
+    }
+
+    fn abort(&mut self) {
+        use cpal::traits::StreamTrait;
+
+        self.aborted.store(true, Ordering::Release);
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+        }
+        let _ = self.stream.pause();
+    }
+
+    fn drain(&mut self, cancel: &CancelFlag) -> VoiceResult<()> {
+        loop {
+            if cancel.is_cancelled() || self.aborted.load(Ordering::Acquire) {
+                self.abort();
+                return Ok(());
+            }
+            let is_empty = self
+                .queue
+                .lock()
+                .expect("cpal audio output queue lock poisoned")
+                .is_empty();
+            if is_empty {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Allow the final audio hardware callback period (~10 ms) to finish cleanly
+        // unless cancelled mid-tail.
+        for _ in 0..5 {
+            if cancel.is_cancelled() || self.aborted.load(Ordering::Acquire) {
+                self.abort();
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "mic")]
+impl Drop for CpalAudioOutputSink {
+    fn drop(&mut self) {
+        use cpal::traits::StreamTrait;
+
+        self.aborted.store(true, Ordering::Release);
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+        }
+        let _ = self.stream.pause();
+    }
+}
+
+/// Opens the system default `cpal` audio output device, synthesizes `request` via `tts`,
+/// resamples and channel-adapts incoming [`AudioFrame`] PCM (`[-1.0, 1.0]`), and plays it
+/// in real time. Immediately stops playback (`<10 ms`) when `cancel` is triggered.
+#[cfg(feature = "mic")]
+pub fn play_tts_stream(
+    tts: &TtsClient,
+    request: TtsRequest,
+    cancel: CancelFlag,
+) -> VoiceResult<TtsPlaybackReport> {
+    if cancel.is_cancelled() {
+        return Ok(TtsPlaybackReport {
+            chunks_played: 0,
+            samples_played: 0,
+            aborted_by_barge_in: true,
+        });
+    }
+
+    let mut sink = CpalAudioOutputSink::open_default(cancel.clone())?;
+    play_tts_stream_to_sink(tts, request, cancel, &mut sink)
 }

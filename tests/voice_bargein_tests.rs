@@ -11,13 +11,14 @@ use palito_dive::os::{
     CapturedFrame, MockOsAdapter, MouseButton, NormalizedCoord, RegionRect, UiAction,
 };
 use palito_dive::voice::{
-    PcmResampler, VOICE_FRAME_SAMPLES, VoiceConfig, VoiceController, VoiceTurnEvent,
+    AudioOutputSink, MockAudioOutputSink, OutputPcmAdapter, PcmResampler, VOICE_FRAME_SAMPLES,
+    VoiceConfig, VoiceController, VoiceTurnEvent, play_tts_stream_to_sink,
 };
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn sample_frame() -> CapturedFrame {
     CapturedFrame {
@@ -700,4 +701,239 @@ fn test_pcm_resampler_streams_44_1k_across_chunk_boundaries() {
         assert_eq!(frame.len(), VOICE_FRAME_SAMPLES);
         assert!(frame.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
     }
+}
+
+#[test]
+fn test_output_pcm_adapter_resamples_24k_mono_to_48k_stereo_and_clamps() {
+    let mut adapter = OutputPcmAdapter::new(48_000, 2);
+
+    // 240 mono samples @ 24 kHz (10 ms) with out-of-range and non-finite edge values.
+    let mut pcm = Vec::with_capacity(240);
+    for i in 0..240 {
+        let t = i as f32 / 24_000.0;
+        pcm.push(0.5 * (2.0 * PI * 440.0 * t).sin());
+    }
+    pcm[0] = 2.5;
+    pcm[1] = -3.0;
+    pcm[2] = f32::NAN;
+
+    let frame = AudioFrame::new(24_000, pcm);
+    let mut out = adapter.adapt_frame(&frame);
+    out.extend(adapter.flush());
+
+    // 240 mono @ 24 kHz -> 480 mono @ 48 kHz -> 960 interleaved stereo samples.
+    assert_eq!(out.len(), 960);
+    for pair in out.chunks_exact(2) {
+        assert_eq!(pair[0], pair[1], "stereo L/R channels must match mono source");
+        assert!(
+            pair[0].is_finite() && (-1.0..=1.0).contains(&pair[0]),
+            "adapted PCM sample must be finite and clamped to [-1.0, 1.0], got {}",
+            pair[0]
+        );
+    }
+    // First sample was 2.5 -> clamped to 1.0.
+    assert!((out[0] - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_play_tts_stream_to_mock_sink_resamples_and_drains_cleanly() {
+    let stt_calls = Arc::new(AtomicUsize::new(0));
+    let last_pcm_len = Arc::new(AtomicUsize::new(0));
+    let manager = build_audio_manager(
+        "Playback test",
+        Arc::clone(&stt_calls),
+        Arc::clone(&last_pcm_len),
+        10,
+        0,
+    );
+    let tts = manager
+        .tts(Target::Role(RoleId::from("tts")))
+        .expect("resolve tts client");
+
+    let mut sink = MockAudioOutputSink::new(48_000, 2);
+    assert_eq!(sink.sample_rate_hz(), 48_000);
+    assert_eq!(sink.channels(), 2);
+
+    let request = TtsRequest {
+        text: "Task complete".to_string(),
+        voice: None,
+        speed: 1.0,
+    };
+    let report = play_tts_stream_to_sink(&tts, request, CancelFlag::new(), &mut sink)
+        .expect("TTS playback to mock sink should succeed");
+
+    assert!(!report.aborted_by_barge_in);
+    assert_eq!(report.chunks_played, 10);
+    // 10 chunks * 240 mono @ 24 kHz = 2400 mono -> 4800 mono @ 48 kHz -> 9600 stereo samples.
+    assert_eq!(report.samples_played, 9_600);
+    assert_eq!(sink.played_samples().len(), 9_600);
+    assert!(sink.is_drained());
+    assert!(!sink.is_aborted());
+    assert!(
+        sink.played_samples()
+            .iter()
+            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+    );
+    for pair in sink.played_samples().chunks_exact(2) {
+        assert_eq!(pair[0], pair[1]);
+    }
+}
+
+#[test]
+fn test_play_tts_stream_to_mock_sink_aborts_immediately_on_cancel() {
+    let stt_calls = Arc::new(AtomicUsize::new(0));
+    let last_pcm_len = Arc::new(AtomicUsize::new(0));
+    let manager = build_audio_manager(
+        "Abort test",
+        Arc::clone(&stt_calls),
+        Arc::clone(&last_pcm_len),
+        30,
+        5,
+    );
+    let tts = manager
+        .tts(Target::Role(RoleId::from("tts")))
+        .expect("resolve tts client");
+
+    // Pre-cancelled flag aborts without synthesizing/playing any chunks.
+    let pre_cancel = CancelFlag::new();
+    pre_cancel.cancel();
+    let mut pre_sink = MockAudioOutputSink::new(48_000, 2);
+    let pre_report = play_tts_stream_to_sink(
+        &tts,
+        TtsRequest {
+            text: "Should not play".into(),
+            voice: None,
+            speed: 1.0,
+        },
+        pre_cancel,
+        &mut pre_sink,
+    )
+    .expect("pre-cancelled playback returns cleanly");
+    assert!(pre_report.aborted_by_barge_in);
+    assert_eq!(pre_report.chunks_played, 0);
+    assert_eq!(pre_report.samples_played, 0);
+    assert!(pre_sink.is_aborted());
+    assert!(pre_sink.played_samples().is_empty());
+
+    // Mid-stream cancellation aborts playback in <10 ms.
+    let cancel = CancelFlag::new();
+    let sink = MockAudioOutputSink::with_write_delay(48_000, 2, Duration::from_millis(25));
+    let mut sink_bg = sink.clone();
+    let cancel_bg = cancel.clone();
+    let tts_bg = tts.clone();
+
+    let handle = thread::spawn(move || {
+        play_tts_stream_to_sink(
+            &tts_bg,
+            TtsRequest {
+                text: "Long spoken response that will be interrupted".into(),
+                voice: None,
+                speed: 1.0,
+            },
+            cancel_bg,
+            &mut sink_bg,
+        )
+        .expect("cancelled playback should return Ok")
+    });
+
+    assert!(
+        sink.wait_until_playing(Duration::from_secs(2)),
+        "mock sink should start receiving PCM samples"
+    );
+
+    let abort_start = Instant::now();
+    cancel.cancel();
+    let report = handle.join().expect("playback thread joined");
+    let abort_elapsed = abort_start.elapsed();
+
+    assert!(report.aborted_by_barge_in);
+    assert!(sink.is_aborted());
+    assert!(sink.abort_count() >= 1);
+    assert!(!sink.is_drained());
+    assert!(
+        report.chunks_played < 30,
+        "playback must stop early on cancel (played {})",
+        report.chunks_played
+    );
+    assert!(
+        abort_elapsed < Duration::from_millis(10),
+        "barge-in abort must complete in <10 ms, took {:?}",
+        abort_elapsed
+    );
+}
+
+#[test]
+fn test_voice_speaker_speak_to_sink_aborts_on_vad_barge_in() {
+    let stt_calls = Arc::new(AtomicUsize::new(0));
+    let last_pcm_len = Arc::new(AtomicUsize::new(0));
+    let manager = build_audio_manager(
+        "Stop talking",
+        Arc::clone(&stt_calls),
+        Arc::clone(&last_pcm_len),
+        25,
+        5,
+    );
+    let stt = manager
+        .stt(Target::Role(RoleId::from("stt")))
+        .expect("resolve stt client");
+    let tts = manager
+        .tts(Target::Role(RoleId::from("tts")))
+        .expect("resolve tts client");
+
+    let os = Arc::new(MockOsAdapter::with_frame(sample_frame()));
+    let seen_instructions = Arc::new(Mutex::new(Vec::new()));
+    let planner = Arc::new(RecordingPlanner::new(Arc::clone(&seen_instructions)));
+    let grounder = Arc::new(FixedGrounder(NormalizedCoord::new(300, 300).unwrap()));
+    let session = Arc::new(DiveSession::new(
+        os,
+        planner,
+        grounder,
+        DiveSessionConfig::default(),
+    ));
+
+    let mut voice_cfg = VoiceConfig::default();
+    voice_cfg.vad = VadConfig {
+        min_speech_frames: 2,
+        hangover_frames: 3,
+        ..VadConfig::default()
+    };
+    let mut controller = VoiceController::new(session, stt, Some(tts), voice_cfg);
+    let speaker = controller.speaker();
+
+    let sink = MockAudioOutputSink::with_write_delay(48_000, 2, Duration::from_millis(20));
+    let mut sink_bg = sink.clone();
+
+    let tts_thread = thread::spawn(move || {
+        speaker
+            .speak_to_sink("Confirming your desktop action now", &mut sink_bg)
+            .expect("speak_to_sink should return cleanly on barge-in")
+    });
+
+    assert!(
+        sink.wait_until_playing(Duration::from_secs(2)),
+        "mock sink should begin playing before barge-in"
+    );
+
+    let speech = speech_pcm_frame();
+    assert_eq!(
+        controller.process_pcm_frame(&speech).unwrap(),
+        VoiceTurnEvent::Silence
+    );
+
+    let barge_in_start = Instant::now();
+    assert_eq!(
+        controller.process_pcm_frame(&speech).unwrap(),
+        VoiceTurnEvent::SpeechStarted { barged_in: true }
+    );
+    let report = tts_thread.join().expect("TTS sink thread joined");
+    let barge_in_elapsed = barge_in_start.elapsed();
+
+    assert!(report.aborted_by_barge_in);
+    assert!(sink.is_aborted());
+    assert!(report.chunks_played < 25);
+    assert!(
+        barge_in_elapsed < Duration::from_millis(10),
+        "VAD barge-in must abort audio output sink in <10 ms, took {:?}",
+        barge_in_elapsed
+    );
 }
