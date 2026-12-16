@@ -1,6 +1,10 @@
 use crate::agent::{AgentError, AgentResult, Grounder, PlanStep};
 use crate::os::{CapturedFrame, NORMALIZED_MAX, NormalizedCoord};
 use palito::manager::CancelFlag;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 /// Row-major spatial grid of patch embeddings (`[grid_h * grid_w, dim]`) produced by a
 /// JEPA / ViT visual encoder.
@@ -385,5 +389,731 @@ impl JepaEncoder for PatchLuminanceJepaEncoder {
         let copy_len = dim.min(Self::FEATURE_DIM);
         q[..copy_len].copy_from_slice(&base[..copy_len]);
         q
+    }
+}
+
+/// Supported floating-point tensor dtypes decoded by [`SafetensorsFile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TensorDtype {
+    F32,
+    F16,
+    BF16,
+}
+
+impl TensorDtype {
+    fn from_header_str(s: &str) -> Option<Self> {
+        match s {
+            "F32" => Some(Self::F32),
+            "F16" => Some(Self::F16),
+            "BF16" => Some(Self::BF16),
+            _ => None,
+        }
+    }
+
+    fn bytes_per_element(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 | Self::BF16 => 2,
+        }
+    }
+}
+
+/// Metadata for a single tensor entry inside a `.safetensors` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorInfo {
+    pub dtype: Option<TensorDtype>,
+    pub dtype_raw: String,
+    pub shape: Vec<usize>,
+    pub data_offsets: [usize; 2],
+}
+
+/// Lightweight zero-dependency `.safetensors` reader supporting `F32`, `F16`, and `BF16`
+/// decoding into `Vec<f32>`.
+///
+/// Reads only the 8-byte header length and UTF-8 JSON metadata on [`SafetensorsFile::open`],
+/// then seeks directly to requested tensor slices so multi-gigabyte checkpoints (such as
+/// `facebook/vjepa2-vitl-fpc64-256/model.safetensors`) open in milliseconds.
+#[derive(Debug, Clone)]
+pub struct SafetensorsFile {
+    path: PathBuf,
+    data_start: u64,
+    tensors: HashMap<String, TensorInfo>,
+}
+
+const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100 * 1024 * 1024;
+
+impl SafetensorsFile {
+    /// Open a `.safetensors` file and parse its UTF-8 JSON tensor header.
+    pub fn open(path: &Path) -> AgentResult<Self> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < 8 {
+            return Err(AgentError::InvalidAction(format!(
+                "safetensors file '{}' too small ({file_len} bytes)",
+                path.display()
+            )));
+        }
+
+        let mut len_buf = [0u8; 8];
+        file.read_exact(&mut len_buf)?;
+        let header_len = u64::from_le_bytes(len_buf);
+        if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
+            return Err(AgentError::InvalidAction(format!(
+                "invalid safetensors header length {header_len} in '{}'",
+                path.display()
+            )));
+        }
+        let data_start = 8u64.checked_add(header_len).ok_or_else(|| {
+            AgentError::InvalidAction("safetensors header length overflow".into())
+        })?;
+        if data_start > file_len {
+            return Err(AgentError::InvalidAction(format!(
+                "safetensors header ({data_start} bytes) exceeds file size ({file_len} bytes)"
+            )));
+        }
+
+        let mut header_bytes = vec![0u8; header_len as usize];
+        file.read_exact(&mut header_bytes)?;
+        let header_val: serde_json::Value = serde_json::from_slice(&header_bytes)?;
+        let header_obj = header_val.as_object().ok_or_else(|| {
+            AgentError::InvalidAction("safetensors header must be a JSON object".into())
+        })?;
+
+        let data_len = (file_len - data_start) as usize;
+        let mut tensors = HashMap::with_capacity(header_obj.len());
+
+        for (name, entry) in header_obj {
+            if name == "__metadata__" {
+                continue;
+            }
+            let obj = entry.as_object().ok_or_else(|| {
+                AgentError::InvalidAction(format!(
+                    "safetensors entry '{name}' must be a JSON object"
+                ))
+            })?;
+            let dtype_raw = obj
+                .get("dtype")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    AgentError::InvalidAction(format!(
+                        "safetensors entry '{name}' missing string 'dtype'"
+                    ))
+                })?
+                .to_string();
+            let dtype = TensorDtype::from_header_str(&dtype_raw);
+
+            let shape_arr = obj
+                .get("shape")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    AgentError::InvalidAction(format!(
+                        "safetensors entry '{name}' missing array 'shape'"
+                    ))
+                })?;
+            let mut shape = Vec::with_capacity(shape_arr.len());
+            for dim in shape_arr {
+                let d = dim.as_u64().ok_or_else(|| {
+                    AgentError::InvalidAction(format!(
+                        "safetensors entry '{name}' has non-integer shape dimension"
+                    ))
+                })? as usize;
+                shape.push(d);
+            }
+
+            let offsets_arr = obj
+                .get("data_offsets")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    AgentError::InvalidAction(format!(
+                        "safetensors entry '{name}' missing array 'data_offsets'"
+                    ))
+                })?;
+            if offsets_arr.len() != 2 {
+                return Err(AgentError::InvalidAction(format!(
+                    "safetensors entry '{name}' data_offsets must have length 2"
+                )));
+            }
+            let start = offsets_arr[0].as_u64().ok_or_else(|| {
+                AgentError::InvalidAction(format!(
+                    "safetensors entry '{name}' invalid start offset"
+                ))
+            })? as usize;
+            let end = offsets_arr[1].as_u64().ok_or_else(|| {
+                AgentError::InvalidAction(format!(
+                    "safetensors entry '{name}' invalid end offset"
+                ))
+            })? as usize;
+            if start > end || end > data_len {
+                return Err(AgentError::InvalidAction(format!(
+                    "safetensors entry '{name}' offsets [{start}, {end}] out of bounds (data len {data_len})"
+                )));
+            }
+
+            tensors.insert(
+                name.clone(),
+                TensorInfo {
+                    dtype,
+                    dtype_raw,
+                    shape,
+                    data_offsets: [start, end],
+                },
+            );
+        }
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            data_start,
+            tensors,
+        })
+    }
+
+    /// Return `true` if a tensor with `name` exists in the header.
+    pub fn contains(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    /// Inspect tensor metadata by name.
+    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.get(name)
+    }
+
+    /// Iterate over all tensor names in the header.
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    /// Decode a tensor (`F32`, `F16`, or `BF16`) into `(shape, Vec<f32>)`.
+    pub fn load_f32(&self, name: &str) -> AgentResult<(Vec<usize>, Vec<f32>)> {
+        let info = self.tensors.get(name).ok_or_else(|| {
+            AgentError::InvalidAction(format!(
+                "tensor '{name}' not found in '{}'",
+                self.path.display()
+            ))
+        })?;
+        let dtype = info.dtype.ok_or_else(|| {
+            AgentError::InvalidAction(format!(
+                "unsupported safetensors dtype '{}' for tensor '{name}' (expected F32, F16, or BF16)",
+                info.dtype_raw
+            ))
+        })?;
+
+        let elem_count = info.shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).ok_or_else(|| {
+            AgentError::InvalidAction(format!("tensor '{name}' shape overflow"))
+        })?;
+        let expected_bytes = elem_count
+            .checked_mul(dtype.bytes_per_element())
+            .ok_or_else(|| {
+                AgentError::InvalidAction(format!("tensor '{name}' byte size overflow"))
+            })?;
+        let [start, end] = info.data_offsets;
+        let actual_bytes = end - start;
+        if actual_bytes != expected_bytes {
+            return Err(AgentError::InvalidAction(format!(
+                "tensor '{name}' byte length mismatch: expected {expected_bytes}, got {actual_bytes}"
+            )));
+        }
+
+        let mut file = File::open(&self.path)?;
+        let seek_pos = self.data_start.checked_add(start as u64).ok_or_else(|| {
+            AgentError::InvalidAction(format!("tensor '{name}' seek offset overflow"))
+        })?;
+        file.seek(SeekFrom::Start(seek_pos))?;
+        let mut raw = vec![0u8; actual_bytes];
+        file.read_exact(&mut raw)?;
+
+        let mut out = Vec::with_capacity(elem_count);
+        match dtype {
+            TensorDtype::F32 => {
+                for chunk in raw.chunks_exact(4) {
+                    out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+            TensorDtype::F16 => {
+                for chunk in raw.chunks_exact(2) {
+                    out.push(f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
+                }
+            }
+            TensorDtype::BF16 => {
+                for chunk in raw.chunks_exact(2) {
+                    out.push(bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
+                }
+            }
+        }
+
+        Ok((info.shape.clone(), out))
+    }
+}
+
+#[inline]
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+#[inline]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = 127u32 - 15 + 1;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        f32::from_bits(sign | (e << 23) | (m << 13))
+    } else if exp == 31 {
+        f32::from_bits(sign | (0xFF << 23) | (mant << 13))
+    } else {
+        let f32_exp = exp + (127 - 15);
+        f32::from_bits(sign | (f32_exp << 23) | (mant << 13))
+    }
+}
+
+/// Architecture parameters for a V-JEPA 2 ViT visual encoder.
+///
+/// Defaults match `facebook/vjepa2-vitl-fpc64-256`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VJepa2Config {
+    pub image_size: usize,
+    pub patch_size: usize,
+    pub hidden_size: usize,
+    pub tubelet_size: usize,
+}
+
+impl Default for VJepa2Config {
+    fn default() -> Self {
+        Self {
+            image_size: 256,
+            patch_size: 16,
+            hidden_size: 1024,
+            tubelet_size: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LinearProjection {
+    out_dim: usize,
+    in_dim: usize,
+    weight: Vec<f32>,
+    bias: Option<Vec<f32>>,
+}
+
+impl LinearProjection {
+    fn project(&self, input: &[f32], output: &mut [f32]) {
+        debug_assert_eq!(input.len(), self.in_dim);
+        debug_assert_eq!(output.len(), self.out_dim);
+        for (o, out_val) in output.iter_mut().enumerate() {
+            let row = &self.weight[o * self.in_dim..(o + 1) * self.in_dim];
+            let mut acc = self.bias.as_ref().map_or(0.0f32, |b| b[o]);
+            acc += dot_f32(row, input);
+            *out_val = acc;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrainedDecisionHeadWeights {
+    patch_proj: LinearProjection,
+    query_proj: LinearProjection,
+}
+
+const VJEPA2_PATCH_WEIGHT_KEY: &str = "encoder.embeddings.patch_embeddings.proj.weight";
+const VJEPA2_PATCH_BIAS_KEY: &str = "encoder.embeddings.patch_embeddings.proj.bias";
+
+const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_INV_STD: [f32; 3] = [1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225];
+
+/// Pure-Rust V-JEPA 2 [`JepaEncoder`] backed by `.safetensors` patch-embedding weights
+/// (`encoder.embeddings.patch_embeddings.proj.weight` + optional bias) and optional trained
+/// `DecisionHead` projection weights (`head.query_proj`, `head.patch_proj`).
+#[derive(Debug, Clone)]
+pub struct SafetensorsVJepa2Encoder {
+    config: VJepa2Config,
+    grid_size: usize,
+    patch_input_dim: usize,
+    /// Collapsed `[hidden_size, 3 * patch_size * patch_size]` patch-embedding projection
+    /// (for 5D Conv3d weights, summed across `tubelet_size`, which is mathematically identical
+    /// to duplicating a static desktop frame across the temporal tubelet).
+    proj_weight: Vec<f32>,
+    proj_bias: Option<Vec<f32>>,
+    decision_head: Option<TrainedDecisionHeadWeights>,
+}
+
+impl SafetensorsVJepa2Encoder {
+    /// Load V-JEPA 2 patch-embedding weights from a `.safetensors` checkpoint.
+    pub fn from_safetensors(model_path: &Path, config: VJepa2Config) -> AgentResult<Self> {
+        if config.image_size == 0
+            || config.patch_size == 0
+            || config.hidden_size == 0
+            || config.tubelet_size == 0
+        {
+            return Err(AgentError::InvalidAction(
+                "VJepa2Config dimensions must all be non-zero".into(),
+            ));
+        }
+        if config.image_size % config.patch_size != 0 {
+            return Err(AgentError::InvalidAction(format!(
+                "VJepa2Config image_size ({}) must be divisible by patch_size ({})",
+                config.image_size, config.patch_size
+            )));
+        }
+
+        let sf = SafetensorsFile::open(model_path)?;
+        let (w_shape, w_data) = sf.load_f32(VJEPA2_PATCH_WEIGHT_KEY)?;
+
+        let p = config.patch_size;
+        let t = config.tubelet_size;
+        let h = config.hidden_size;
+        let patch_input_dim = 3 * p * p;
+
+        let proj_weight = collapse_patch_embedding_weight(&w_shape, &w_data, h, t, p)?;
+
+        let proj_bias = if sf.contains(VJEPA2_PATCH_BIAS_KEY) {
+            let (b_shape, b_data) = sf.load_f32(VJEPA2_PATCH_BIAS_KEY)?;
+            if b_shape != [h] {
+                return Err(AgentError::InvalidAction(format!(
+                    "expected '{VJEPA2_PATCH_BIAS_KEY}' shape [{h}], got {b_shape:?}"
+                )));
+            }
+            Some(b_data)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            config,
+            grid_size: config.image_size / config.patch_size,
+            patch_input_dim,
+            proj_weight,
+            proj_bias,
+            decision_head: None,
+        })
+    }
+
+    /// Attach trained `DecisionHead` projection weights (`head.query_proj` and `head.patch_proj`,
+    /// or their `.weight` / optional `.bias` counterparts) from a `.safetensors` file.
+    pub fn with_decision_head(mut self, path: &Path) -> AgentResult<Self> {
+        let sf = SafetensorsFile::open(path)?;
+        let patch_proj = load_linear_projection(&sf, "head.patch_proj")?;
+        let query_proj = load_linear_projection(&sf, "head.query_proj")?;
+
+        if patch_proj.in_dim != self.config.hidden_size {
+            return Err(AgentError::InvalidAction(format!(
+                "head.patch_proj input dim ({}) must match VJepa2Config hidden_size ({})",
+                patch_proj.in_dim, self.config.hidden_size
+            )));
+        }
+        if patch_proj.out_dim != query_proj.out_dim {
+            return Err(AgentError::InvalidAction(format!(
+                "head.patch_proj out_dim ({}) must match head.query_proj out_dim ({})",
+                patch_proj.out_dim, query_proj.out_dim
+            )));
+        }
+
+        self.decision_head = Some(TrainedDecisionHeadWeights {
+            patch_proj,
+            query_proj,
+        });
+        Ok(self)
+    }
+
+    /// Return the encoder configuration.
+    pub fn config(&self) -> VJepa2Config {
+        self.config
+    }
+
+    /// Output embedding dimension produced by [`JepaEncoder::encode_frame`].
+    pub fn output_dim(&self) -> usize {
+        self.decision_head
+            .as_ref()
+            .map_or(self.config.hidden_size, |dh| dh.patch_proj.out_dim)
+    }
+}
+
+fn collapse_patch_embedding_weight(
+    shape: &[usize],
+    data: &[f32],
+    hidden_size: usize,
+    tubelet_size: usize,
+    patch_size: usize,
+) -> AgentResult<Vec<f32>> {
+    let spatial = patch_size * patch_size;
+    let patch_input_dim = 3 * spatial;
+
+    // 5D Conv3d weight: [hidden_size, 3, tubelet_size, patch_size, patch_size]
+    if shape == [hidden_size, 3, tubelet_size, patch_size, patch_size] {
+        let mut collapsed = vec![0.0f32; hidden_size * patch_input_dim];
+        for o in 0..hidden_size {
+            for c in 0..3 {
+                let dst_base = o * patch_input_dim + c * spatial;
+                for t in 0..tubelet_size {
+                    let src_base = ((o * 3 + c) * tubelet_size + t) * spatial;
+                    for s in 0..spatial {
+                        collapsed[dst_base + s] += data[src_base + s];
+                    }
+                }
+            }
+        }
+        return Ok(collapsed);
+    }
+
+    // 4D Conv2d weight: [hidden_size, 3, patch_size, patch_size]
+    if shape == [hidden_size, 3, patch_size, patch_size] {
+        return Ok(data.to_vec());
+    }
+
+    // 2D flattened weight: [hidden_size, 3 * tubelet_size * patch_size * patch_size]
+    if shape == [hidden_size, 3 * tubelet_size * spatial] {
+        let mut collapsed = vec![0.0f32; hidden_size * patch_input_dim];
+        for o in 0..hidden_size {
+            for c in 0..3 {
+                let dst_base = o * patch_input_dim + c * spatial;
+                for t in 0..tubelet_size {
+                    let src_base = ((o * 3 + c) * tubelet_size + t) * spatial;
+                    for s in 0..spatial {
+                        collapsed[dst_base + s] += data[src_base + s];
+                    }
+                }
+            }
+        }
+        return Ok(collapsed);
+    }
+
+    // 2D flattened 2D-patch weight: [hidden_size, 3 * patch_size * patch_size]
+    if shape == [hidden_size, patch_input_dim] {
+        return Ok(data.to_vec());
+    }
+
+    Err(AgentError::InvalidAction(format!(
+        "unexpected '{VJEPA2_PATCH_WEIGHT_KEY}' shape {shape:?}; expected [{hidden_size}, 3, {tubelet_size}, {patch_size}, {patch_size}] or [{hidden_size}, 3, {patch_size}, {patch_size}]"
+    )))
+}
+
+fn load_linear_projection(sf: &SafetensorsFile, base_name: &str) -> AgentResult<LinearProjection> {
+    let weight_key_alt = format!("{base_name}.weight");
+    let weight_key = if sf.contains(base_name) {
+        base_name
+    } else if sf.contains(&weight_key_alt) {
+        weight_key_alt.as_str()
+    } else {
+        return Err(AgentError::InvalidAction(format!(
+            "decision head tensor '{base_name}' (or '{weight_key_alt}') not found"
+        )));
+    };
+
+    let (w_shape, weight) = sf.load_f32(weight_key)?;
+    if w_shape.len() != 2 || w_shape[0] == 0 || w_shape[1] == 0 {
+        return Err(AgentError::InvalidAction(format!(
+            "decision head tensor '{weight_key}' must be non-empty 2D [out_dim, in_dim], got {w_shape:?}"
+        )));
+    }
+    let out_dim = w_shape[0];
+    let in_dim = w_shape[1];
+
+    let bias_key = format!("{base_name}.bias");
+    let bias = if sf.contains(&bias_key) {
+        let (b_shape, b_data) = sf.load_f32(&bias_key)?;
+        if b_shape != [out_dim] {
+            return Err(AgentError::InvalidAction(format!(
+                "decision head bias '{bias_key}' expected shape [{out_dim}], got {b_shape:?}"
+            )));
+        }
+        Some(b_data)
+    } else {
+        None
+    };
+
+    Ok(LinearProjection {
+        out_dim,
+        in_dim,
+        weight,
+        bias,
+    })
+}
+
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let len = a.len().min(b.len());
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let chunks = len / 4;
+    for i in 0..chunks {
+        let base = i * 4;
+        s0 += a[base] * b[base];
+        s1 += a[base + 1] * b[base + 1];
+        s2 += a[base + 2] * b[base + 2];
+        s3 += a[base + 3] * b[base + 3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for i in (chunks * 4)..len {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
+/// Deterministic feature-hashed text query vector (L2-normalized) for semantic target descriptions.
+fn hash_text_query(target_desc: &str, dim: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; dim];
+    if dim == 0 {
+        return v;
+    }
+
+    let lowered = target_desc.to_ascii_lowercase();
+    let mut has_token = false;
+    for token in lowered.split(|c: char| !c.is_alphanumeric()) {
+        if token.is_empty() {
+            continue;
+        }
+        has_token = true;
+        // FNV-1a 64-bit hash for deterministic cross-platform feature hashing.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in token.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let idx = (h as usize) % dim;
+        let sign = if (h >> 63) == 0 { 1.0f32 } else { -1.0f32 };
+        v[idx] += sign;
+    }
+
+    if !has_token {
+        v[0] = 1.0;
+        return v;
+    }
+
+    let norm_sq: f32 = v.iter().map(|&x| x * x).sum();
+    if norm_sq > 0.0 {
+        let inv_norm = 1.0 / norm_sq.sqrt();
+        for x in &mut v {
+            *x *= inv_norm;
+        }
+    } else {
+        v[0] = 1.0;
+    }
+    v
+}
+
+impl JepaEncoder for SafetensorsVJepa2Encoder {
+    fn encode_frame(&self, frame: &CapturedFrame) -> AgentResult<PatchGrid> {
+        let frame_w = frame.width as usize;
+        let frame_h = frame.height as usize;
+        let expected_rgba = frame_w
+            .checked_mul(frame_h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| AgentError::InvalidAction("frame dimensions overflow".into()))?;
+        if frame_w == 0 || frame_h == 0 || frame.rgba.len() < expected_rgba {
+            return Err(AgentError::InvalidAction(format!(
+                "invalid RGBA frame {}x{} (buffer len {}, expected >= {expected_rgba})",
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            )));
+        }
+
+        let img_size = self.config.image_size;
+        let patch_size = self.config.patch_size;
+        let hidden_size = self.config.hidden_size;
+        let grid_size = self.grid_size;
+        let spatial = patch_size * patch_size;
+        let out_dim = self.output_dim();
+
+        // Precompute source pixel coordinates for fast resize to `image_size x image_size`.
+        let mut src_x = Vec::with_capacity(img_size);
+        let mut src_y = Vec::with_capacity(img_size);
+        for x in 0..img_size {
+            src_x.push(((x * frame_w) / img_size).min(frame_w - 1) * 4);
+        }
+        for y in 0..img_size {
+            src_y.push(((y * frame_h) / img_size).min(frame_h - 1) * frame_w * 4);
+        }
+
+        let patch_count = grid_size * grid_size;
+        let mut embeddings = vec![0.0f32; patch_count * out_dim];
+        let mut patch_buf = vec![0.0f32; self.patch_input_dim];
+        let mut hidden_buf = if self.decision_head.is_some() {
+            vec![0.0f32; hidden_size]
+        } else {
+            Vec::new()
+        };
+
+        let inv_255 = 1.0f32 / 255.0;
+
+        for gy in 0..grid_size {
+            let py_base = gy * patch_size;
+            for gx in 0..grid_size {
+                let px_base = gx * patch_size;
+
+                // Extract normalized CHW patch `[3, patch_size, patch_size]` with ImageNet mean/std.
+                for py in 0..patch_size {
+                    let row_offset = src_y[py_base + py];
+                    let dst_row = py * patch_size;
+                    for px in 0..patch_size {
+                        let idx = row_offset + src_x[px_base + px];
+                        let r = (frame.rgba[idx] as f32 * inv_255 - IMAGENET_MEAN[0])
+                            * IMAGENET_INV_STD[0];
+                        let g = (frame.rgba[idx + 1] as f32 * inv_255 - IMAGENET_MEAN[1])
+                            * IMAGENET_INV_STD[1];
+                        let b = (frame.rgba[idx + 2] as f32 * inv_255 - IMAGENET_MEAN[2])
+                            * IMAGENET_INV_STD[2];
+
+                        let s = dst_row + px;
+                        patch_buf[s] = r;
+                        patch_buf[spatial + s] = g;
+                        patch_buf[2 * spatial + s] = b;
+                    }
+                }
+
+                let dst_slice = &mut embeddings
+                    [(gy * grid_size + gx) * out_dim..(gy * grid_size + gx + 1) * out_dim];
+
+                if let Some(dh) = &self.decision_head {
+                    for (o, h_val) in hidden_buf.iter_mut().enumerate() {
+                        let row = &self.proj_weight
+                            [o * self.patch_input_dim..(o + 1) * self.patch_input_dim];
+                        let bias = self.proj_bias.as_ref().map_or(0.0f32, |b| b[o]);
+                        *h_val = bias + dot_f32(row, &patch_buf);
+                    }
+                    dh.patch_proj.project(&hidden_buf, dst_slice);
+                } else {
+                    for (o, out_val) in dst_slice.iter_mut().enumerate() {
+                        let row = &self.proj_weight
+                            [o * self.patch_input_dim..(o + 1) * self.patch_input_dim];
+                        let bias = self.proj_bias.as_ref().map_or(0.0f32, |b| b[o]);
+                        *out_val = bias + dot_f32(row, &patch_buf);
+                    }
+                }
+            }
+        }
+
+        Ok(PatchGrid {
+            grid_w: grid_size,
+            grid_h: grid_size,
+            dim: out_dim,
+            embeddings,
+        })
+    }
+
+    fn encode_query(&self, target_desc: &str, dim: usize) -> Vec<f32> {
+        if dim == 0 {
+            return Vec::new();
+        }
+        if let Some(dh) = &self.decision_head {
+            let raw = hash_text_query(target_desc, dh.query_proj.in_dim);
+            let mut projected = vec![0.0f32; dh.query_proj.out_dim];
+            dh.query_proj.project(&raw, &mut projected);
+            projected.resize(dim, 0.0);
+            projected
+        } else {
+            hash_text_query(target_desc, dim)
+        }
     }
 }
