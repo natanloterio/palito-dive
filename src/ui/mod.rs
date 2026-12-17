@@ -140,11 +140,15 @@ impl IslandSharedState {
         if trimmed.is_empty() {
             return false;
         }
+        // Snapshot the running turn's CancelFlag *before* sending on `tx` so that if the
+        // worker immediately dequeues `cmd` and calls `reset_cancel()` for the new turn,
+        // we only ever cancel the previous turn's flag — never the newly submitted turn's flag.
+        let prev_cancel = self.is_busy().then(|| self.cancel_flag());
         if let Ok(guard) = self.command_tx.lock() {
             if let Some(tx) = guard.as_ref() {
                 if tx.send(trimmed.to_string()).is_ok() {
-                    if self.is_busy() {
-                        self.cancel_flag().cancel();
+                    if let Some(flag) = prev_cancel {
+                        flag.cancel();
                     }
                     return true;
                 }
@@ -336,6 +340,26 @@ impl IslandSharedState {
     /// Returns `true` once [`Self::request_close`] has been called.
     pub fn should_close(&self) -> bool {
         self.should_close.load(Ordering::SeqCst)
+    }
+
+    /// Start a voice transcription pass and return an RAII [`VoiceTranscriptionGuard`]
+    /// that guarantees `finish_voice_transcription()` is called even on unwind.
+    pub fn start_voice_transcription_guard(&self) -> VoiceTranscriptionGuard {
+        let _ = self.begin_voice_transcription();
+        VoiceTranscriptionGuard {
+            state: self.clone(),
+        }
+    }
+}
+
+/// RAII guard clearing [`IslandSharedState::is_voice_transcribing`] on drop.
+pub struct VoiceTranscriptionGuard {
+    state: IslandSharedState,
+}
+
+impl Drop for VoiceTranscriptionGuard {
+    fn drop(&mut self) {
+        self.state.finish_voice_transcription();
     }
 }
 

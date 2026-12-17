@@ -663,8 +663,8 @@ fn run_interactive_session(
                                     );
                                     let whisper_pcm =
                                         palito_dive::voice::prepare_whisper_pcm(&pcm);
-                                    let _preempted_busy =
-                                        voice_island.begin_voice_transcription();
+                                    let _stt_guard =
+                                        voice_island.start_voice_transcription_guard();
                                     if !voice_island.is_busy() {
                                         voice_island.set_status("Transcribing...");
                                     }
@@ -698,7 +698,7 @@ fn run_interactive_session(
                                             }
                                         }
                                     }
-                                    voice_island.finish_voice_transcription();
+                                    drop(_stt_guard);
                                 } else if !voice_island.is_busy() {
                                     voice_island.set_status(
                                         "Voice detected (configure stt role to transcribe)",

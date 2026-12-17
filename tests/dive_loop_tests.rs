@@ -1289,6 +1289,10 @@ fn test_post_action_settle_waits_between_action_and_capture_and_aborts_on_cancel
         .run_instruction_with_cancel("Click", cancel)
         .unwrap();
     assert_eq!(rep.stop_reason, SessionStopReason::Cancelled);
+    assert_eq!(
+        rep.steps_executed, 1,
+        "action already injected before settle cancellation must be recorded in history"
+    );
     assert!(
         t_cancel.elapsed() < Duration::from_millis(200),
         "settle wait must abort promptly on cancel, took {:?}",
@@ -1329,7 +1333,13 @@ fn test_dive_session_auto_focuses_unfocused_target_before_type_text() {
             text: Some("Rust".into()),
         },
         PlanStep {
-            thought: "Now search box is clicked, type query".into(),
+            thought: "Select all existing text in search box".into(),
+            target_desc: "Search box".into(),
+            action: "key_press".into(),
+            text: Some("Ctrl+A".into()),
+        },
+        PlanStep {
+            thought: "Now search box is clicked and selected, type query".into(),
             target_desc: "Search box".into(),
             action: "type_text".into(),
             text: Some("Rust".into()),
@@ -1342,7 +1352,7 @@ fn test_dive_session_auto_focuses_unfocused_target_before_type_text() {
         },
     ]));
     // Only 2 Grounder coords supplied — proving Grounder runs ONLY on the 2 coerced Click steps
-    // and is skipped on the 2 focused TypeText steps + 1 KeyPress step!
+    // and is skipped on the 2 focused TypeText steps + KeyPress/Ctrl+A steps!
     let grounder = Arc::new(ScriptedGrounder::new(vec![
         NormalizedCoord::new(235, 29).unwrap(),
         NormalizedCoord::new(464, 263).unwrap(),
@@ -1354,7 +1364,7 @@ fn test_dive_session_auto_focuses_unfocused_target_before_type_text() {
         .run_instruction("Go to wikipedia.org and search Rust")
         .unwrap();
     assert_eq!(report.stop_reason, SessionStopReason::Completed);
-    assert_eq!(report.steps_executed, 5);
+    assert_eq!(report.steps_executed, 6);
     assert_eq!(
         os.recorded_actions(),
         vec![
@@ -1371,6 +1381,9 @@ fn test_dive_session_auto_focuses_unfocused_target_before_type_text() {
             UiAction::Click {
                 coord: NormalizedCoord::new(464, 263).unwrap(),
                 button: MouseButton::Left,
+            },
+            UiAction::KeyCombo {
+                keys: vec!["Ctrl".into(), "A".into()],
             },
             UiAction::TypeText {
                 text: "Rust".into(),

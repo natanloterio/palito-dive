@@ -378,14 +378,18 @@ impl PipeWireFrameSlot {
         self.frame_ready.notify_all();
     }
 
-    fn mark_input_injected(&self) {
+    fn current_sequence(&self) -> Option<u64> {
         let guard = self
             .latest_frame
             .lock()
             .expect("wayland latest_frame lock poisoned");
-        if let Some(frame) = guard.as_ref() {
+        guard.as_ref().map(|f| f.sequence)
+    }
+
+    fn mark_input_injected_after(&self, pre_seq: Option<u64>) {
+        if let Some(seq) = pre_seq {
             self.min_fresh_sequence
-                .store(frame.sequence.saturating_add(1), Ordering::Release);
+                .store(seq.saturating_add(1), Ordering::Release);
         }
     }
 
@@ -1254,6 +1258,8 @@ impl OsAdapter for WaylandAdapter {
             .lock()
             .expect("wayland input_tracker lock poisoned");
 
+        let pre_seq = self.frame_slot.current_sequence();
+
         #[cfg(all(feature = "wayland", target_os = "linux"))]
         if let Some(portal_mutex) = &self.live_portal {
             let portal = portal_mutex
@@ -1261,7 +1267,7 @@ impl OsAdapter for WaylandAdapter {
                 .expect("wayland live_portal lock poisoned");
             let res = self.inject_via_portal(&portal, action, region, &mut tracker);
             if res.is_ok() {
-                self.frame_slot.mark_input_injected();
+                self.frame_slot.mark_input_injected_after(pre_seq);
             }
             return res;
         }
@@ -1320,7 +1326,7 @@ impl OsAdapter for WaylandAdapter {
             }
         };
         if res.is_ok() {
-            self.frame_slot.mark_input_injected();
+            self.frame_slot.mark_input_injected_after(pre_seq);
         }
         res
     }

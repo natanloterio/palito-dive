@@ -365,6 +365,22 @@ fn should_focus_target_before_type(plan: &PlanStep, history: &[ActionSchema]) ->
             if key == "ctrl+l" || key == "control+l" {
                 return false;
             }
+            let is_in_field_edit_chord = matches!(
+                key.as_str(),
+                "ctrl+a"
+                    | "control+a"
+                    | "ctrl+c"
+                    | "control+c"
+                    | "ctrl+v"
+                    | "control+v"
+                    | "ctrl+x"
+                    | "control+x"
+                    | "ctrl+z"
+                    | "control+z"
+            );
+            if is_in_field_edit_chord {
+                continue;
+            }
             if key == "enter" || key == "return" || key.contains('+') {
                 return true;
             }
@@ -1453,6 +1469,7 @@ impl DiveSession {
                 ));
             }
 
+            let mut post_settle_needed = false;
             if let Some(action) = ui_action {
                 let is_explicit_wait = matches!(action, UiAction::Wait { .. });
                 let t_act = Instant::now();
@@ -1464,21 +1481,7 @@ impl DiveSession {
                         t_act.elapsed().as_secs_f64() * 1000.0
                     );
                 }
-                if !is_explicit_wait && !self.post_action_settle.is_zero() {
-                    let deadline = Instant::now() + self.post_action_settle;
-                    while Instant::now() < deadline {
-                        if self.check_cancelled(&kill_switch, &cancel) {
-                            return Ok(self.finish_report(
-                                SessionStopReason::Cancelled,
-                                history,
-                                trajectory_path,
-                                session_start,
-                            ));
-                        }
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        std::thread::sleep(rem.min(std::time::Duration::from_millis(15)));
-                    }
-                }
+                post_settle_needed = !is_explicit_wait && !self.post_action_settle.is_zero();
             }
 
             if let Some(rec) = &recorder {
@@ -1487,6 +1490,22 @@ impl DiveSession {
 
             history.push(schema);
             prev_frame = Some(frame);
+
+            if post_settle_needed {
+                let deadline = Instant::now() + self.post_action_settle;
+                while Instant::now() < deadline {
+                    if self.check_cancelled(&kill_switch, &cancel) {
+                        return Ok(self.finish_report(
+                            SessionStopReason::Cancelled,
+                            history,
+                            trajectory_path,
+                            session_start,
+                        ));
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(rem.min(std::time::Duration::from_millis(15)));
+                }
+            }
         }
 
         Ok(self.finish_report(
