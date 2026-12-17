@@ -656,13 +656,19 @@ class TestHeadless4kCdpBridge(unittest.TestCase):
                     local_base_url=wiki.base_url,
                 ) as bridge:
                     with _BridgeJsonClient("127.0.0.1", bridge.port) as client:
-                        search_rect = chrome.cdp.eval_js(
-                            "(() => { const el = document.querySelector('#searchInput');"
-                            " if (!el) return null;"
-                            " const r = el.getBoundingClientRect();"
-                            " return {x: r.left + r.width / 2, y: r.top + r.height / 2}; })()"
-                        )
-                        self.assertIsInstance(search_rect, dict)
+                        search_rect = None
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline:
+                            search_rect = chrome.cdp.eval_js(
+                                "(() => { const el = document.querySelector('#searchInput');"
+                                " if (!el) return null;"
+                                " const r = el.getBoundingClientRect();"
+                                " return {x: r.left + r.width / 2, y: r.top + r.height / 2}; })()"
+                            )
+                            if isinstance(search_rect, dict) and search_rect.get("y", 0) > 88:
+                                break
+                            time.sleep(0.05)
+                        self.assertIsInstance(search_rect, dict, "Missing #searchInput on /wiki-home")
                         client.request(
                             {
                                 "op": "inject",
