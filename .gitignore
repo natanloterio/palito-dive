@@ -1,3 +1,5 @@
 /target
 Cargo.lock
 .superpowers/
+__pycache__/
+*.py[cod]

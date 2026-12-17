@@ -1,8 +1,10 @@
+pub mod bridge;
 pub mod macos;
 pub mod wayland;
 pub mod windows;
 pub mod x11;
 
+pub use bridge::BridgeOsAdapter;
 pub use macos::MacOsAdapter;
 pub use wayland::WaylandAdapter;
 pub use windows::WindowsAdapter;

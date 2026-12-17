@@ -1,0 +1,41 @@
+{
+  "voice": "en-US-Chirp3-HD-Achird",
+  "sample_rate": 24000,
+  "lead_ms": 250,
+  "trail_ms": 600,
+  "fixtures": {
+    "phase_a_wikipedia_rust": {
+      "file": "phase_a_wikipedia_rust.wav",
+      "text": "Go to wikipedia.org and search for Rust programming language.",
+      "voice": "en-US-Chirp3-HD-Achird",
+      "sample_rate": 24000,
+      "lead_ms": 250,
+      "trail_ms": 600,
+      "nframes": 125040,
+      "duration_sec": 5.21,
+      "sha256": "5c815c2b47a3d5add3664d63ed3f34c64400d96abd1da244d9b6e54bda0cfd88"
+    },
+    "phase_b1_scroll": {
+      "file": "phase_b1_scroll.wav",
+      "text": "Scroll down to the syntax section.",
+      "voice": "en-US-Chirp3-HD-Achird",
+      "sample_rate": 24000,
+      "lead_ms": 250,
+      "trail_ms": 600,
+      "nframes": 76080,
+      "duration_sec": 3.17,
+      "sha256": "68530c7693c77f6c4500c481f02f2680068557d6c62cabcebebd6b97f3dd6a1d"
+    },
+    "phase_b2_new_tab": {
+      "file": "phase_b2_new_tab.wav",
+      "text": "Open a new tab.",
+      "voice": "en-US-Chirp3-HD-Achird",
+      "sample_rate": 24000,
+      "lead_ms": 250,
+      "trail_ms": 600,
+      "nframes": 54000,
+      "duration_sec": 2.25,
+      "sha256": "521095cea33bee4d49298fcb6231fac54605333ba62b82031eb03b86481ed0fb"
+    }
+  }
+}

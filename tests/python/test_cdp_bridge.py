@@ -1,0 +1,453 @@
+import json
+import os
+import queue
+import socket
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import run_live_eval  # noqa: E402
+
+
+class _BridgeJsonClient:
+    """Raw TCP newline-delimited JSON client speaking BridgeOsAdapter's wire protocol."""
+
+    def __init__(self, host: str, port: int, timeout: float = 15.0) -> None:
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._reader = self._sock.makefile("r", encoding="utf-8", newline="\n")
+        self._writer = self._sock.makefile("w", encoding="utf-8", newline="\n")
+
+    def request(self, payload: dict) -> dict:
+        self._writer.write(json.dumps(payload) + "\n")
+        self._writer.flush()
+        line = self._reader.readline()
+        if not line:
+            raise EOFError("Bridge closed TCP connection unexpectedly")
+        return json.loads(line)
+
+    def close(self) -> None:
+        try:
+            self._writer.close()
+        finally:
+            try:
+                self._reader.close()
+            finally:
+                self._sock.close()
+
+    def __enter__(self) -> "_BridgeJsonClient":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # Check zombie state on Linux /proc/<pid>/stat
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            parts = stat_path.read_text(encoding="utf-8").split()
+            if len(parts) > 2 and parts[2] == "Z":
+                return False
+        except OSError:
+            return False
+    return True
+
+
+class TestHeadless4kCdpBridge(unittest.TestCase):
+    def test_wayland_backend_requires_allow_live_desktop_flag(self) -> None:
+        with self.assertRaises(SystemExit) as ctx:
+            run_live_eval.main(["--backend", "wayland"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_headless_4k_chrome_cdp_bridge_end_to_end(self) -> None:
+        chrome_pid: int | None = None
+        shm_path: Path | None = None
+
+        with run_live_eval.LocalWikiServer() as wiki:
+            initial_url = f"{wiki.base_url}/newtab"
+            with run_live_eval.HeadlessChromeSession(
+                initial_url=initial_url,
+                local_base_url=wiki.base_url,
+                online=False,
+            ) as chrome:
+                chrome_pid = chrome.pid
+                self.assertIsNotNone(chrome_pid)
+                self.assertTrue(_pid_is_alive(chrome_pid))
+
+                with run_live_eval.EvalBridgeTcpServer(
+                    cdp=chrome.cdp,
+                    wiki_server=wiki,
+                    local_base_url=wiki.base_url,
+                ) as bridge:
+                    shm_path = bridge.shm_path
+                    with _BridgeJsonClient("127.0.0.1", bridge.port) as client:
+                        # 1. hello
+                        hello = client.request({"op": "hello"})
+                        self.assertTrue(hello.get("ok"), hello)
+                        self.assertEqual(hello.get("width"), 3840)
+                        self.assertEqual(hello.get("height"), 2160)
+                        self.assertEqual(hello.get("scale"), 1.0)
+
+                        # 2. capture -> 3840x2160 RGBA8 (33,177,600 bytes), sequence == 1
+                        cap = client.request({"op": "capture"})
+                        self.assertTrue(cap.get("ok"), cap)
+                        self.assertEqual(cap.get("width"), 3840)
+                        self.assertEqual(cap.get("height"), 2160)
+                        self.assertEqual(cap.get("sequence"), 1)
+                        rgba_path = Path(cap["rgba_path"])
+                        self.assertTrue(rgba_path.is_file(), f"Missing {rgba_path}")
+                        self.assertEqual(
+                            rgba_path.stat().st_size,
+                            3840 * 2160 * 4,
+                        )
+
+                        # 3. Click #palito-eval-omnibox (x=600, y=65), type wikipedia.org, press Enter
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {
+                                    "kind": "click",
+                                    "x": 600,
+                                    "y": 65,
+                                    "button": "left",
+                                },
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {"kind": "type_text", "text": "wikipedia.org"},
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {"kind": "key_press", "key": "Enter"},
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+
+                        # Wait for navigation to /wiki-home
+                        deadline = time.monotonic() + 10.0
+                        dom = bridge.get_dom_state()
+                        while time.monotonic() < deadline and not dom.phase_a_visited_wiki_home:
+                            time.sleep(0.1)
+                            dom = bridge.get_dom_state()
+                        self.assertTrue(
+                            dom.phase_a_visited_wiki_home,
+                            f"Expected phase_a_visited_wiki_home=True, got {dom}",
+                        )
+
+                        # Wait for #searchInput to be ready and locate its center
+                        search_rect = None
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline:
+                            search_rect = chrome.cdp.eval_js(
+                                "(() => { const el = document.querySelector('#searchInput');"
+                                " if (!el) return null;"
+                                " const r = el.getBoundingClientRect();"
+                                " return {x: r.left + r.width / 2, y: r.top + r.height / 2}; })()"
+                            )
+                            if isinstance(search_rect, dict) and search_rect.get("y", 0) > 88:
+                                break
+                            time.sleep(0.1)
+                        self.assertIsInstance(search_rect, dict, "Missing #searchInput on /wiki-home")
+
+                        # 4. Click #searchInput center, type "Rust programming language", press Enter
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {
+                                    "kind": "click",
+                                    "x": search_rect["x"],
+                                    "y": search_rect["y"],
+                                    "button": "left",
+                                },
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {
+                                    "kind": "type_text",
+                                    "text": "Rust programming language",
+                                },
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {"kind": "key_press", "key": "Enter"},
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+
+                        deadline = time.monotonic() + 10.0
+                        dom = bridge.get_dom_state()
+                        while time.monotonic() < deadline and not (
+                            dom.phase_a_submitted_search and dom.phase_a_reached_rust_article
+                        ):
+                            time.sleep(0.1)
+                            dom = bridge.get_dom_state()
+                        self.assertTrue(dom.phase_a_submitted_search, dom)
+                        self.assertTrue(dom.phase_a_reached_rust_article, dom)
+
+                        # Verify #Syntax is positioned >= 3600px down on the Rust article
+                        syntax_top = chrome.cdp.eval_js(
+                            "(() => { const el = document.querySelector('#Syntax');"
+                            " return el ? el.getBoundingClientRect().top + window.scrollY : -1; })()"
+                        )
+                        self.assertIsNotNone(syntax_top)
+                        self.assertGreaterEqual(syntax_top, 3600)
+
+                        # 5. Send scroll (dy: -120.0, matching src/agent.rs) -> assert window.scrollY > 0
+                        #    and verify #Syntax (>= 3600px) still requires >= 3 scroll actions.
+                        scroll_payload = {
+                            "op": "inject",
+                            "action": {
+                                "kind": "scroll",
+                                "x": 1920,
+                                "y": 1080,
+                                "dx": 0.0,
+                                "dy": -120.0,
+                            },
+                        }
+                        resp = client.request(scroll_payload)
+                        self.assertTrue(resp.get("ok"), resp)
+                        deadline = time.monotonic() + 5.0
+                        scroll_y1 = 0
+                        while time.monotonic() < deadline:
+                            scroll_y1 = chrome.cdp.eval_js("window.scrollY") or 0
+                            if scroll_y1 > 0:
+                                break
+                            time.sleep(0.05)
+                        self.assertGreater(scroll_y1, 0, f"Expected scrollY > 0, got {scroll_y1}")
+
+                        resp = client.request(scroll_payload)
+                        self.assertTrue(resp.get("ok"), resp)
+                        deadline = time.monotonic() + 5.0
+                        scroll_y2 = scroll_y1
+                        while time.monotonic() < deadline:
+                            scroll_y2 = chrome.cdp.eval_js("window.scrollY") or 0
+                            if scroll_y2 > scroll_y1:
+                                break
+                            time.sleep(0.05)
+                        self.assertGreater(
+                            scroll_y2,
+                            scroll_y1,
+                            f"Expected second scroll to advance scrollY ({scroll_y2} <= {scroll_y1})",
+                        )
+                        self.assertGreater(
+                            syntax_top,
+                            scroll_y2 + run_live_eval.VIEWPORT_HEIGHT,
+                            f"Expected #Syntax ({syntax_top}px) to require >= 3 scrolls (after 2 scrolls: scrollY={scroll_y2})",
+                        )
+
+                        # 6. Test repeated pixel click detection (< 24 px without DOM progress)
+                        for _ in range(2):
+                            resp = client.request(
+                                {
+                                    "op": "inject",
+                                    "action": {
+                                        "kind": "click",
+                                        "x": 1920,
+                                        "y": 600,
+                                        "button": "left",
+                                    },
+                                }
+                            )
+                            self.assertTrue(resp.get("ok"), resp)
+                        self.assertGreaterEqual(bridge.get_dom_state().repeated_pixel_clicks, 1)
+
+                        # 7. Click #palito-eval-newtab -> assert phase_b_opened_new_tab is True
+                        newtab_rect = chrome.cdp.eval_js(
+                            "(() => { const el = document.querySelector('#palito-eval-newtab');"
+                            " if (!el) return null;"
+                            " const r = el.getBoundingClientRect();"
+                            " return {x: r.left + r.width / 2, y: r.top + r.height / 2}; })()"
+                        )
+                        self.assertIsInstance(newtab_rect, dict, "Missing #palito-eval-newtab")
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {
+                                    "kind": "click",
+                                    "x": newtab_rect["x"],
+                                    "y": newtab_rect["y"],
+                                    "button": "left",
+                                },
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+
+                        deadline = time.monotonic() + 10.0
+                        dom = bridge.get_dom_state()
+                        while time.monotonic() < deadline and not dom.phase_b_opened_new_tab:
+                            time.sleep(0.1)
+                            dom = bridge.get_dom_state()
+                        self.assertTrue(dom.phase_b_opened_new_tab, dom)
+
+                        # 8. Also test ctrl+t key_combo and flush
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {"kind": "key_combo", "keys": ["ctrl", "t"]},
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+                        resp = client.request({"op": "flush"})
+                        self.assertTrue(resp.get("ok"), resp)
+
+        # 9. After context manager exit: Chrome PID is dead and /dev/shm file is deleted
+        self.assertIsNotNone(chrome_pid)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and _pid_is_alive(chrome_pid):
+            time.sleep(0.1)
+        self.assertFalse(_pid_is_alive(chrome_pid), f"Chrome PID {chrome_pid} still alive")
+        self.assertIsNotNone(shm_path)
+        self.assertFalse(shm_path.exists(), f"Leftover shm file {shm_path}")
+
+    def test_wayland_chrome_observer_cleans_up_on_startup_timeout(self) -> None:
+        spawned: list[subprocess.Popen[str]] = []
+        real_popen = subprocess.Popen
+
+        def _fake_popen(_cmd, **kwargs):
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=kwargs.get("stdout", subprocess.DEVNULL),
+                stderr=kwargs.get("stderr", subprocess.PIPE),
+                text=kwargs.get("text", True),
+                start_new_session=kwargs.get("start_new_session", True),
+            )
+            spawned.append(proc)
+            return proc
+
+        observer = run_live_eval.WaylandChromeObserver(
+            initial_url="about:blank",
+            chrome_bin="/bin/true",
+        )
+        captured_user_data_dir: Path | None = None
+        orig_close = observer.close
+
+        def _spy_close() -> None:
+            nonlocal captured_user_data_dir
+            if captured_user_data_dir is None:
+                captured_user_data_dir = observer._user_data_dir
+            orig_close()
+
+        observer.close = _spy_close  # type: ignore[method-assign]
+
+        with mock.patch.object(run_live_eval.subprocess, "Popen", side_effect=_fake_popen):
+            with self.assertRaises(queue.Empty):
+                observer.start(startup_timeout=0.1)
+
+        self.assertEqual(len(spawned), 1)
+        child_pid = spawned[0].pid
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and _pid_is_alive(child_pid):
+            time.sleep(0.05)
+        self.assertFalse(_pid_is_alive(child_pid), f"Child PID {child_pid} leaked after timeout")
+        self.assertIsNone(observer._proc)
+        self.assertIsNotNone(captured_user_data_dir)
+        self.assertFalse(
+            captured_user_data_dir.exists(),
+            f"Temp user-data-dir leaked: {captured_user_data_dir}",
+        )
+
+    def test_online_wikipedia_direct_rust_article_latches_submitted_search(self) -> None:
+        class _StubOnlineWikiCdp:
+            def read_page_snapshot(self) -> dict:
+                return {
+                    "url": "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                    "title": "Rust (programming language) - Wikipedia",
+                    "activeId": "",
+                    "activeTag": "BODY",
+                    "scrollY": 0,
+                    "evalState": {},
+                }
+
+        with run_live_eval.EvalBridgeTcpServer(
+            cdp=_StubOnlineWikiCdp(),  # type: ignore[arg-type]
+            wiki_server=None,
+        ) as bridge:
+            dom = bridge.get_dom_state()
+            self.assertTrue(dom.phase_a_visited_wiki_home, dom)
+            self.assertTrue(dom.phase_a_submitted_search, dom)
+            self.assertTrue(dom.phase_a_reached_rust_article, dom)
+
+    def test_drain_line_queue_and_phase_b2_wait_when_b1_completes_normally(self) -> None:
+        q: queue.Queue[str] = queue.Queue()
+        q.put("stale post-phase-a starting instruction: 'echo'")
+        q.put("stale line")
+        run_live_eval._drain_line_queue(q)
+        self.assertTrue(q.empty())
+
+        # Simulate B1 completing with Completed before B2 starts and finishes.
+        q.put("[2026-12-17 14:00:14.000] palito-dive finished: Completed (3 steps executed in 1200.0ms)")
+        q.put("[2026-12-17 14:00:14.200] [palito-dive] starting instruction: 'Open a new tab.'")
+        q.put("[2026-12-17 14:00:15.100] palito-dive finished: Completed (1 steps executed in 900.0ms)")
+
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        finished = run_live_eval._wait_for_phase_b2_finish(
+            q,
+            b1_started="starting instruction: 'Scroll down to the syntax section.'",
+            timeout=2.0,
+            proc=fake_proc,
+        )
+        self.assertIsNotNone(finished)
+        self.assertIn("1 steps executed", finished or "")
+
+    def test_control_t_key_combo_latches_opened_new_tab(self) -> None:
+        class _StubNewTabCdp:
+            def __init__(self) -> None:
+                self.combos: list[list[str]] = []
+
+            def key_combo(self, keys: list[str]) -> None:
+                self.combos.append(keys)
+
+            def read_page_snapshot(self) -> dict:
+                return {
+                    "url": "http://127.0.0.1/wiki/Rust_(programming_language)",
+                    "title": "Rust",
+                    "activeId": "",
+                    "activeTag": "BODY",
+                    "scrollY": 0,
+                    "evalState": {},
+                }
+
+        stub = _StubNewTabCdp()
+        with run_live_eval.EvalBridgeTcpServer(
+            cdp=stub,  # type: ignore[arg-type]
+            wiki_server=None,
+        ) as bridge:
+            resp = bridge.handle_request(
+                {"op": "inject", "action": {"kind": "key_combo", "keys": ["Control", "t"]}}
+            )
+            self.assertTrue(resp.get("ok"), resp)
+            self.assertEqual(stub.combos, [["Control", "t"]])
+            self.assertTrue(bridge.get_dom_state().phase_b_opened_new_tab)
+
+
+if __name__ == "__main__":
+    unittest.main()
