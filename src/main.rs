@@ -649,8 +649,9 @@ fn run_interactive_floating_island(
             #[cfg(feature = "mic")]
             let mut active_tts_cancel: Option<CancelFlag> = None;
             let mut planner_loaded = false;
+            let mut pending_barge_in: Option<String> = None;
 
-            while let Ok(cmd) = rx.recv() {
+            while let Some(cmd) = pending_barge_in.take().or_else(|| rx.recv().ok()) {
                 #[cfg(feature = "mic")]
                 if let Some(prev_tts) = active_tts_cancel.take() {
                     prev_tts.cancel();
@@ -672,8 +673,10 @@ fn run_interactive_floating_island(
 
                 worker_island.set_status("Running...");
 
-                let spoken = match session.run_instruction_with_cancel(&cmd, cancel) {
+                let (spoken, cancelled) = match session.run_instruction_with_cancel(&cmd, cancel) {
                     Ok(report) => {
+                        let is_cancelled =
+                            matches!(report.stop_reason, SessionStopReason::Cancelled);
                         worker_island
                             .set_step(report.steps_executed, format!("{:?}", report.stop_reason));
                         println!(
@@ -683,13 +686,30 @@ fn run_interactive_floating_island(
                         if let Some(path) = report.trajectory_path {
                             println!("trajectory written to: {}", path.display());
                         }
-                        spoken_confirmation_for_stop_reason(report.stop_reason)
+                        (
+                            spoken_confirmation_for_stop_reason(report.stop_reason),
+                            is_cancelled,
+                        )
                     }
                     Err(err) => {
                         eprintln!("palito-dive error: {err}");
-                        "Stopped."
+                        ("Stopped.", false)
                     }
                 };
+
+                // If a voice/text barge-in preempted this session, coalesce to the latest
+                // queued instruction and jump straight into it without speaking "Stopped.".
+                if cancelled {
+                    while let Ok(newer) = rx.try_recv() {
+                        pending_barge_in = Some(newer);
+                    }
+                    if let Some(ref next_instr) = pending_barge_in {
+                        println!(
+                            "[palito-dive] barge-in preempted previous task -> starting: '{next_instr}'"
+                        );
+                        continue;
+                    }
+                }
 
                 let tts_cancel = worker_island.reset_cancel();
                 worker_island.set_recording_screen(false);
