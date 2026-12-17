@@ -71,6 +71,10 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     vjepa_encoder: Option<PathBuf>,
 
+    /// Opt-in path to a trained V-JEPA 2 DecisionHead .safetensors file for bounded local 256x256 click refinement around the VLM's coarse target.
+    #[arg(long, value_name = "PATH")]
+    vjepa_refine: Option<PathBuf>,
+
     /// Emit detailed per-step agent reasoning, grounding, and OS action logs.
     #[arg(long)]
     pub debug: bool,
@@ -117,10 +121,18 @@ fn load_vjepa_grounder(
     vjepa_head: Option<&Path>,
     vjepa_encoder: Option<&Path>,
 ) -> Result<Option<(Arc<dyn Grounder>, String)>, Box<dyn std::error::Error>> {
+    load_vjepa_grounder_with_flag("--vjepa-head", vjepa_head, vjepa_encoder)
+}
+
+fn load_vjepa_grounder_with_flag(
+    flag_name: &str,
+    vjepa_head: Option<&Path>,
+    vjepa_encoder: Option<&Path>,
+) -> Result<Option<(Arc<dyn Grounder>, String)>, Box<dyn std::error::Error>> {
     let Some(head_path) = vjepa_head else {
         if let Some(enc_path) = vjepa_encoder {
             return Err(format!(
-                "--vjepa-encoder '{}' requires --vjepa-head <PATH>",
+                "--vjepa-encoder '{}' requires {flag_name} <PATH>",
                 enc_path.display()
             )
             .into());
@@ -130,7 +142,7 @@ fn load_vjepa_grounder(
 
     if !head_path.is_file() {
         return Err(format!(
-            "--vjepa-head file not found or not a regular file: '{}'",
+            "{flag_name} file not found or not a regular file: '{}'",
             head_path.display()
         )
         .into());
@@ -147,7 +159,7 @@ fn load_vjepa_grounder(
         let enc = SafetensorsVJepa2Encoder::from_safetensors(enc_path, VJepa2Config::default())
             .map_err(|e| format!("failed to load --vjepa-encoder '{}': {e}", enc_path.display()))?
             .with_decision_head(head_path)
-            .map_err(|e| format!("failed to load --vjepa-head '{}': {e}", head_path.display()))?;
+            .map_err(|e| format!("failed to load {flag_name} '{}': {e}", head_path.display()))?;
         (
             enc,
             format!(
@@ -161,7 +173,7 @@ fn load_vjepa_grounder(
             SafetensorsVJepa2Encoder::from_bundled_safetensors(head_path, VJepa2Config::default())
                 .map_err(|e| {
                     format!(
-                        "failed to load bundled --vjepa-head '{}': {e}",
+                        "failed to load bundled {flag_name} '{}': {e}",
                         head_path.display()
                     )
                 })?;
@@ -178,10 +190,22 @@ fn load_vjepa_grounder(
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let vjepa_grounder = load_vjepa_grounder(
+    let explicit_vjepa_grounder = load_vjepa_grounder(
         cli.vjepa_head.as_deref(),
         cli.vjepa_encoder.as_deref(),
     )?;
+    let vjepa_refiner = match cli.vjepa_refine.as_deref() {
+        Some(path) => {
+            if explicit_vjepa_grounder.is_some() {
+                return Err(
+                    "--vjepa-refine cannot be combined with standalone --vjepa-head".into(),
+                );
+            }
+            load_vjepa_grounder_with_flag("--vjepa-refine", Some(path), None)?
+                .map(|(g, _)| (g, path.to_path_buf()))
+        }
+        None => None,
+    };
 
     let manifest = match &cli.manifest {
         Some(path) => {
@@ -194,7 +218,28 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let device = manifest.runtime.device.unwrap_or(0);
     let hw = HardwareProbe::detect(manifest.runtime.backend.as_deref(), device);
     let resolved = manifest.resolve_profile(&hw, cli.profile.as_deref())?;
-    let grounder_desc = vjepa_grounder.as_ref().map(|(_, desc)| desc.as_str());
+    let grounder_is_uitars = resolved
+        .roles
+        .get(&RoleId::from("grounder"))
+        .map(|m| {
+            let s = m.as_str().to_ascii_lowercase();
+            s.contains("uitars") || s.contains("ui-tars")
+        })
+        .unwrap_or(false);
+
+    let grounder_banner_owned = if let Some((_, desc)) = &explicit_vjepa_grounder {
+        Some(desc.clone())
+    } else if let Some((_, path)) = &vjepa_refiner {
+        Some(format!(
+            "Hybrid VLM (1344x756) + V-JEPA 2 DecisionHead (<1ms 256x256 refine: {})",
+            path.display()
+        ))
+    } else if grounder_is_uitars {
+        Some("UI-TARS VLM (1344x756 pixel-exact single-pass)".to_string())
+    } else {
+        None
+    };
+    let grounder_desc = grounder_banner_owned.as_deref();
 
     if cli.live_demo_dry_run {
         let detected = match PlatformAdapterFactory::detect() {
@@ -219,7 +264,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let tts_configured = resolved.roles.contains_key(&RoleId::from("tts"));
     let manager = ModelManager::from_manifest(resolved.clone())?;
-    let agent = Arc::new(UnifiedSingleModelAgent::new(Arc::clone(&manager)));
+    let agent = Arc::new(UnifiedSingleModelAgent::new(Arc::clone(&manager)).with_debug(cli.debug));
 
     let (os, adapter_desc) = connect_wayland_adapter(WaylandSessionConfig::default())?;
     print_startup_banner(
@@ -230,9 +275,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         grounder_desc,
     );
 
-    let (grounder, use_two_pass_crop): (Arc<dyn Grounder>, bool) = match vjepa_grounder {
+    let (grounder, use_two_pass_crop): (Arc<dyn Grounder>, bool) = match explicit_vjepa_grounder {
         Some((jepa_grounder, _)) => (jepa_grounder, false),
-        None => (agent.clone(), true),
+        None => (
+            agent.clone(),
+            vjepa_refiner.is_none() && !grounder_is_uitars,
+        ),
     };
 
     let mut session = DiveSession::new(
@@ -245,7 +293,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
     )
     .with_debug(cli.debug);
-    if use_two_pass_crop {
+    if let Some((refiner, _)) = vjepa_refiner {
+        session = session.with_vjepa_refiner(refiner, 256, 10);
+    } else if use_two_pass_crop {
         session = session.with_two_pass_crop(512);
     }
     let session = Arc::new(session);
@@ -1059,6 +1109,42 @@ mod tests {
         assert!(
             err.to_string().contains("--vjepa-head"),
             "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn test_cli_vjepa_refine_is_opt_in_and_parses_path() {
+        let default_cli = Cli::try_parse_from(["palito-dive"])
+            .expect("default CLI invocation must parse");
+        assert_eq!(default_cli.vjepa_head, None);
+        assert_eq!(default_cli.vjepa_refine, None);
+
+        let cli = Cli::try_parse_from([
+            "palito-dive",
+            "--vjepa-refine",
+            "/tmp/vjepa2_decision_head.safetensors",
+        ])
+        .expect("CLI must parse --vjepa-refine <PATH>");
+        assert_eq!(
+            cli.vjepa_refine,
+            Some(PathBuf::from("/tmp/vjepa2_decision_head.safetensors"))
+        );
+    }
+
+    #[test]
+    fn test_load_vjepa_refine_rejects_missing_file() {
+        let err = match load_vjepa_grounder_with_flag(
+            "--vjepa-refine",
+            Some(Path::new("/nonexistent/path/vjepa2_decision_head.safetensors")),
+            None,
+        ) {
+            Ok(_) => panic!("missing --vjepa-refine file must return a startup error"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--vjepa-refine") && msg.contains("vjepa2_decision_head.safetensors"),
+            "unexpected error message: {msg}"
         );
     }
 }
