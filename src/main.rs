@@ -461,11 +461,17 @@ fn run_interactive_floating_island(
             };
 
             #[cfg(feature = "mic")]
+            let tts_playing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            #[cfg(feature = "mic")]
+            let tts_playing_mic = Arc::clone(&tts_playing);
+
+            #[cfg(feature = "mic")]
             let live_mic = if voice_enabled {
                 use palito::audio::{VadConfig, VadDetector, VadEvent};
                 use palito_dive::os::KillSwitchFlag;
-                use palito_dive::voice::start_mic_capture_frames;
+                use palito_dive::voice::{compute_adaptive_vad_threshold, start_mic_capture_frames};
                 use std::collections::VecDeque;
+                use std::sync::atomic::Ordering;
 
                 worker_island.set_status("Loading models...");
                 worker_island.set_download_progress("stt", 65.0, "Loading STT...");
@@ -482,8 +488,10 @@ fn run_interactive_floating_island(
                 let mut warmup_frames: usize = 0;
                 let mut calib_rms_sum: f32 = 0.0;
                 let mut calib_frames: usize = 0;
-                const WARMUP_SKIP_FRAMES: usize = 35; // ~0.7s ADC wakeup capacitor settling
+                let mut tts_reverb_cooldown: usize = 0;
+                const WARMUP_SKIP_FRAMES: usize = 65; // ~1.3s USB/analog ADC wakeup capacitor settling
                 const CALIB_TARGET_FRAMES: usize = 20; // ~0.4s steady-state noise floor calibration
+                const TTS_REVERB_TAIL_FRAMES: usize = 15; // ~0.3s speaker reverb guard after TTS finishes
                 const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 6; // 6s safety cap
                 let mut pre_roll: VecDeque<Vec<f32>> = VecDeque::with_capacity(pre_roll_cap);
                 let mut utterance_pcm: Vec<f32> = Vec::new();
@@ -495,7 +503,7 @@ fn run_interactive_floating_island(
                     Some(worker_island.mic_muted_atomic()),
                     Some(worker_island.mic_level_atomic()),
                     move |frame| {
-                        // Allow ALSA/PipeWire ADC wakeup transient to settle, then calibrate ambient noise floor.
+                        // Allow ALSA/PipeWire/USB ADC wakeup transient to settle, then calibrate ambient noise floor.
                         if vad.is_none() {
                             if warmup_frames < WARMUP_SKIP_FRAMES {
                                 warmup_frames += 1;
@@ -512,7 +520,7 @@ fn run_interactive_floating_island(
                             if calib_frames >= CALIB_TARGET_FRAMES {
                                 let ambient_rms = calib_rms_sum / calib_frames as f32;
                                 let mut cfg = VadConfig::default();
-                                cfg.energy_threshold = (ambient_rms * 2.5).clamp(0.012, 0.045);
+                                cfg.energy_threshold = compute_adaptive_vad_threshold(ambient_rms);
                                 cfg.hangover_frames = 20; // ~400 ms pause tolerance between words
                                 println!(
                                     "[palito-dive] mic noise floor calibrated: ambient_rms={ambient_rms:.4}, vad_threshold={:.4}",
@@ -520,6 +528,22 @@ fn run_interactive_floating_island(
                                 );
                                 vad = Some(VadDetector::new(cfg));
                             }
+                            return;
+                        }
+
+                        // Half-duplex speaker echo guard: ignore open-air speaker output while TTS
+                        // plays its short confirmation ("Done." / "Stopped.") plus room reverb tail.
+                        if tts_playing_mic.load(Ordering::Acquire) {
+                            tts_reverb_cooldown = TTS_REVERB_TAIL_FRAMES;
+                            if let Some(v) = vad.as_mut() {
+                                v.reset();
+                            }
+                            pre_roll.clear();
+                            utterance_pcm.clear();
+                            return;
+                        }
+                        if tts_reverb_cooldown > 0 {
+                            tts_reverb_cooldown -= 1;
                             return;
                         }
 
@@ -724,15 +748,18 @@ fn run_interactive_floating_island(
                 if let Some(tts_client) = tts.clone() {
                     active_tts_cancel = Some(tts_cancel.clone());
                     let text = spoken.to_string();
+                    let tts_flag = Arc::clone(&tts_playing);
+                    tts_flag.store(true, std::sync::atomic::Ordering::Release);
                     std::thread::spawn(move || {
                         let request = palito::audio::TtsRequest {
                             text,
                             voice: None,
                             speed: 1.0,
                         };
-                        if let Err(err) =
-                            palito_dive::voice::play_tts_stream(&tts_client, request, tts_cancel)
-                        {
+                        let res =
+                            palito_dive::voice::play_tts_stream(&tts_client, request, tts_cancel);
+                        tts_flag.store(false, std::sync::atomic::Ordering::Release);
+                        if let Err(err) = res {
                             eprintln!("[palito-dive] TTS playback error: {err}");
                         }
                     });
