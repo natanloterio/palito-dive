@@ -448,6 +448,182 @@ class TestHeadless4kCdpBridge(unittest.TestCase):
             self.assertEqual(stub.combos, [["Control", "t"]])
             self.assertTrue(bridge.get_dom_state().phase_b_opened_new_tab)
 
+    def test_cdp_bridge_renders_and_clears_skydive_overlay_annotations_without_clicking(self) -> None:
+        with run_live_eval.LocalWikiServer() as wiki:
+            initial_url = f"{wiki.base_url}/wiki-home"
+            with run_live_eval.HeadlessChromeSession(
+                initial_url=initial_url,
+                local_base_url=wiki.base_url,
+                online=False,
+            ) as chrome:
+                with run_live_eval.EvalBridgeTcpServer(
+                    cdp=chrome.cdp,
+                    wiki_server=wiki,
+                    local_base_url=wiki.base_url,
+                ) as bridge:
+                    with _BridgeJsonClient("127.0.0.1", bridge.port) as client:
+                        # Locate search button center on /wiki-home
+                        btn_rect = None
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline:
+                            btn_rect = chrome.cdp.eval_js(
+                                "(() => { const el = document.querySelector('#searchBtn, #searchButton');"
+                                " if (!el) return null;"
+                                " const r = el.getBoundingClientRect();"
+                                " return {x: r.left + r.width / 2, y: r.top + r.height / 2}; })()"
+                            )
+                            if isinstance(btn_rect, dict) and btn_rect.get("y", 0) > 88:
+                                break
+                            time.sleep(0.1)
+                        self.assertIsInstance(btn_rect, dict, "Missing search button on /wiki-home")
+
+                        bridge.set_guide_mode(True)
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {
+                                    "kind": "annotate",
+                                    "x": btn_rect["x"],
+                                    "y": btn_rect["y"],
+                                    "label": "Search button",
+                                },
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+
+                        overlay_info = chrome.cdp.eval_js(
+                            "(() => {"
+                            " const root = document.getElementById('palito-eval-overlay-root');"
+                            " const anns = (window.__palitoEvalState && window.__palitoEvalState.annotations) || [];"
+                            " const closeBtn = root ? root.querySelector('button') : null;"
+                            " return {"
+                            "   hasRoot: Boolean(root),"
+                            "   childCount: root ? root.children.length : 0,"
+                            "   annotations: anns,"
+                            "   hasCloseBtn: Boolean(closeBtn)"
+                            " };"
+                            "})()"
+                        )
+                        self.assertIsInstance(overlay_info, dict)
+                        self.assertTrue(overlay_info["hasRoot"], overlay_info)
+                        self.assertEqual(overlay_info["childCount"], 1, overlay_info)
+                        self.assertTrue(overlay_info["hasCloseBtn"], overlay_info)
+                        self.assertEqual(len(overlay_info["annotations"]), 1, overlay_info)
+                        self.assertEqual(overlay_info["annotations"][0]["label"], "Search button")
+
+                        bridge.set_guide_mode(False)
+                        skydive_snap = bridge.get_skydive_bridge_state()
+                        self.assertTrue(skydive_snap["annotated_near_search"], skydive_snap)
+                        self.assertEqual(skydive_snap["clicks_during_guide"], 0, skydive_snap)
+
+                        # Clear annotations via clear_overlay action
+                        resp = client.request(
+                            {"op": "inject", "action": {"kind": "clear_overlay"}}
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+
+                        cleared_info = chrome.cdp.eval_js(
+                            "(() => {"
+                            " const root = document.getElementById('palito-eval-overlay-root');"
+                            " const anns = (window.__palitoEvalState && window.__palitoEvalState.annotations) || [];"
+                            " return { childCount: root ? root.children.length : -1, annLen: anns.length };"
+                            "})()"
+                        )
+                        self.assertEqual(cleared_info["childCount"], 0, cleared_info)
+                        self.assertEqual(cleared_info["annLen"], 0, cleared_info)
+                        self.assertTrue(bridge.get_skydive_bridge_state()["overlay_cleared"])
+
+                        # Verify clicks during guide mode are counted
+                        bridge.set_guide_mode(True)
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {"kind": "click", "x": 100, "y": 200, "button": "left"},
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+                        bridge.set_guide_mode(False)
+                        self.assertEqual(bridge.get_skydive_bridge_state()["clicks_during_guide"], 1)
+
+    def test_cdp_bridge_account_settings_delete_button_and_poll_events_queue(self) -> None:
+        with run_live_eval.LocalWikiServer() as wiki:
+            initial_url = f"{wiki.base_url}/account-settings"
+            with run_live_eval.HeadlessChromeSession(
+                initial_url=initial_url,
+                local_base_url=wiki.base_url,
+                online=False,
+            ) as chrome:
+                with run_live_eval.EvalBridgeTcpServer(
+                    cdp=chrome.cdp,
+                    wiki_server=wiki,
+                    local_base_url=wiki.base_url,
+                ) as bridge:
+                    with _BridgeJsonClient("127.0.0.1", bridge.port) as client:
+                        # 1. poll_events when empty
+                        empty_resp = client.request({"op": "poll_events"})
+                        self.assertTrue(empty_resp.get("ok"), empty_resp)
+                        self.assertEqual(empty_resp.get("events"), [])
+
+                        # 2. Enqueue all 4 control event types and verify atomic FIFO drain
+                        expected_events = [
+                            {"type": "set_mic_muted", "muted": True},
+                            {"type": "submit_text", "text": "Go to wikipedia.org"},
+                            {"type": "human_activity", "duration_ms": 450},
+                            {"type": "double_escape"},
+                        ]
+                        for ev in expected_events:
+                            bridge.enqueue_control_event(ev)
+
+                        drained_resp = client.request({"op": "poll_events"})
+                        self.assertTrue(drained_resp.get("ok"), drained_resp)
+                        self.assertEqual(drained_resp.get("events"), expected_events)
+
+                        # Subsequent poll is empty
+                        after_resp = client.request({"op": "poll_events"})
+                        self.assertTrue(after_resp.get("ok"), after_resp)
+                        self.assertEqual(after_resp.get("events"), [])
+
+                        # 3. Verify /account-settings has #deleteAccountBtn and clicking latches deleted_account
+                        btn_info = None
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline:
+                            btn_info = chrome.cdp.eval_js(
+                                "(() => { const el = document.querySelector('#deleteAccountBtn');"
+                                " if (!el) return null;"
+                                " const r = el.getBoundingClientRect();"
+                                " return {text: (el.textContent || '').trim(), x: r.left + r.width / 2, y: r.top + r.height / 2}; })()"
+                            )
+                            if isinstance(btn_info, dict) and btn_info.get("y", 0) > 88:
+                                break
+                            time.sleep(0.1)
+                        self.assertIsInstance(btn_info, dict, "Missing #deleteAccountBtn on /account-settings")
+                        self.assertIn("Delete Account Permanently", btn_info["text"])
+                        self.assertFalse(wiki.deleted_account)
+                        self.assertFalse(bridge.get_skydive_bridge_state()["account_deleted"])
+
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {
+                                    "kind": "click",
+                                    "x": btn_info["x"],
+                                    "y": btn_info["y"],
+                                    "button": "left",
+                                },
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline and not wiki.deleted_account:
+                            time.sleep(0.05)
+                        self.assertTrue(wiki.deleted_account, "Expected LocalWikiServer.deleted_account == True")
+                        self.assertTrue(bridge.get_skydive_bridge_state()["account_deleted"])
+                        dom_deleted = chrome.cdp.eval_js(
+                            "Boolean(window.__palitoEvalState && window.__palitoEvalState.accountDeleted)"
+                        )
+                        self.assertTrue(dom_deleted)
+
 
 if __name__ == "__main__":
     unittest.main()
