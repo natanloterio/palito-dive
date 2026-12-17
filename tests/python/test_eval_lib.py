@@ -376,6 +376,47 @@ Source Output #87
         # Barge-in: 8 (cancelled) + 0 ("Stopped." spoken during B1->B2 handoff) + 3 (100ms <= 500ms) = 11
         self.assertEqual(scorecard["subscores"]["phase_b_barge_in"], 11)
 
+    def test_early_vad_speech_end_preemption_clamps_barge_in_preempt_ms_to_zero(self) -> None:
+        log_lines = [
+            "[2026-12-17 14:30:01.000] [palito-dive] VAD: speech started",
+            "[2026-12-17 14:30:03.000] [palito-dive] VAD: speech ended (2.00s, 32000 samples)",
+            "[2026-12-17 14:30:03.200] [palito-dive] voice transcript (200.0ms): 'Go to Wikipedia and search for Rust.'",
+            "[2026-12-17 14:30:03.210] [palito-dive] starting instruction: 'Go to Wikipedia and search for Rust.'",
+            "[2026-12-17 14:30:05.000] [DEBUG] session stopped: Completed after 5 steps (1790.00ms)",
+            "[2026-12-17 14:30:05.001] palito-dive finished: Completed (5 steps executed in 1791.0ms)",
+            "[2026-12-17 14:30:10.000] [palito-dive] VAD: speech started",
+            "[2026-12-17 14:30:11.000] [palito-dive] VAD: speech ended (1.00s, 16000 samples)",
+            "[2026-12-17 14:30:11.200] [palito-dive] voice transcript (200.0ms): 'Scroll down to the syntax section.'",
+            "[2026-12-17 14:30:11.210] [palito-dive] starting instruction: 'Scroll down to the syntax section.'",
+            "[2026-12-17 14:30:12.000] [palito-dive] VAD: speech started",
+            "[2026-12-17 14:30:12.800] [palito-dive] VAD: speech ended (0.80s, 12800 samples)",
+            # Preempted immediately at VAD: speech ended (12.810s), BEFORE Whisper finishes at 13.050s!
+            "[2026-12-17 14:30:12.810] [DEBUG] session stopped: Cancelled after 1 steps (1600.00ms)",
+            "[2026-12-17 14:30:12.811] palito-dive finished: Cancelled (1 steps executed in 1601.0ms)",
+            "[2026-12-17 14:30:13.050] [palito-dive] voice transcript (250.0ms): 'Open a new tab.'",
+            "[2026-12-17 14:30:13.055] [palito-dive] barge-in preempted previous task -> starting: 'Open a new tab.'",
+            "[2026-12-17 14:30:13.060] [palito-dive] starting instruction: 'Open a new tab.'",
+            "[2026-12-17 14:30:14.000] [DEBUG] session stopped: Completed after 2 steps (940.00ms)",
+            "[2026-12-17 14:30:14.001] palito-dive finished: Completed (2 steps executed in 941.0ms)",
+        ]
+        summary = eval_lib.parse_dive_logs(log_lines)
+        dom = eval_lib.DomEvaluationState(
+            phase_a_visited_wiki_home=True,
+            phase_a_submitted_search=True,
+            phase_a_reached_rust_article=True,
+            phase_b_opened_new_tab=True,
+            repeated_pixel_clicks=0,
+        )
+        t_base = eval_lib.parse_log_timestamp("2026-12-17 14:30:00.000")
+        playback_windows = [
+            (t_base + 0.8, t_base + 3.1),
+            (t_base + 9.8, t_base + 11.1),
+            (t_base + 11.8, t_base + 12.9),
+        ]
+        scorecard = eval_lib.compute_scorecard(summary, dom, playback_windows)
+        self.assertEqual(scorecard["metrics"]["barge_in_preempt_ms"], 0.0)
+        self.assertEqual(scorecard["subscores"]["phase_b_barge_in"], 15)
+
 
 if __name__ == "__main__":
     unittest.main()

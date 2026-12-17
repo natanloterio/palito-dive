@@ -527,7 +527,14 @@ def compute_scorecard(
     if phase_b1_cancelled and phase_b1_run is not None and phase_b2_tr is not None:
         cancel_ts = phase_b1_run.session_stopped_ts or phase_b1_run.finished_ts
         if cancel_ts is not None:
-            barge_in_preempt_ms = round((cancel_ts - phase_b2_tr.timestamp) * 1000.0, 2)
+            raw_delta_ms = round((cancel_ts - phase_b2_tr.timestamp) * 1000.0, 2)
+            earliest_b2_ts = phase_b2_tr.vad_speech_start_ts or phase_b2_tr.vad_speech_end_ts
+            if raw_delta_ms < 0.0 and (
+                earliest_b2_ts is None or cancel_ts >= earliest_b2_ts - 0.05
+            ):
+                barge_in_preempt_ms = 0.0
+            else:
+                barge_in_preempt_ms = raw_delta_ms
 
     barge_in_utterance_to_start_ms: float | None = None
     if (

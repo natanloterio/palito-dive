@@ -53,6 +53,7 @@ pub struct IslandSharedState {
     mic_level: Arc<AtomicU32>,
     should_close: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
+    voice_transcribing: Arc<AtomicBool>,
     command_tx: Arc<Mutex<Option<Sender<String>>>>,
 }
 
@@ -67,6 +68,7 @@ impl IslandSharedState {
             mic_level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             should_close: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
+            voice_transcribing: Arc::new(AtomicBool::new(false)),
             command_tx: Arc::new(Mutex::new(None)),
         }
     }
@@ -159,6 +161,29 @@ impl IslandSharedState {
     /// Mark whether an instruction is currently executing.
     pub fn set_busy(&self, busy: bool) {
         self.busy.store(busy, Ordering::SeqCst);
+    }
+
+    /// Mark the start of an STT voice transcription pass. If an agent turn is currently
+    /// executing (`is_busy() == true`), immediately cancels the active turn's [`CancelFlag`]
+    /// so any in-flight VLM request yields the GPU scheduler to Whisper right away without
+    /// tripping the permanent OS kill switch. Returns `true` if a busy turn was preempted.
+    pub fn begin_voice_transcription(&self) -> bool {
+        self.voice_transcribing.store(true, Ordering::Release);
+        if self.is_busy() {
+            self.cancel_flag().cancel();
+            return true;
+        }
+        false
+    }
+
+    /// Mark completion of an STT voice transcription pass.
+    pub fn finish_voice_transcription(&self) {
+        self.voice_transcribing.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` while an STT voice transcription pass is actively running.
+    pub fn is_voice_transcribing(&self) -> bool {
+        self.voice_transcribing.load(Ordering::Acquire)
     }
 
     /// Update the live status line shown on the Floating Island.

@@ -235,3 +235,29 @@ fn island_submit_command_while_busy_cancels_active_session_for_barge_in() {
     );
     assert_eq!(rx.recv().unwrap(), "Go to facebook.com.");
 }
+
+#[test]
+fn island_begin_voice_transcription_preempts_busy_session_immediately() {
+    let cancel = CancelFlag::new();
+    let os_kill_switch = KillSwitchFlag::new();
+    let state = IslandSharedState::new(cancel.clone()).with_kill_switch(os_kill_switch.clone());
+
+    assert!(!state.is_voice_transcribing());
+    // While idle, starting STT marks transcribing=true without cancelling anything.
+    assert!(!state.begin_voice_transcription());
+    assert!(state.is_voice_transcribing());
+    assert!(!cancel.is_cancelled());
+    state.finish_voice_transcription();
+    assert!(!state.is_voice_transcribing());
+
+    // While busy executing a VLM step, starting STT immediately cancels the active turn's
+    // CancelFlag (freeing the GPU scheduler for Whisper) without tripping the permanent OS kill switch.
+    let active_cancel = state.reset_cancel();
+    state.set_busy(true);
+    assert!(state.begin_voice_transcription());
+    assert!(state.is_voice_transcribing());
+    assert!(active_cancel.is_cancelled());
+    assert!(!os_kill_switch.is_cancelled());
+    state.finish_voice_transcription();
+    assert!(!state.is_voice_transcribing());
+}
