@@ -793,6 +793,7 @@ impl WaylandAdapter {
                 std::thread::sleep(Duration::from_millis(*millis));
                 Ok(())
             }
+            UiAction::Annotate { .. } | UiAction::ClearOverlay => Ok(()),
         }
     }
 }
@@ -1324,6 +1325,7 @@ impl OsAdapter for WaylandAdapter {
                 std::thread::sleep(Duration::from_millis(*millis));
                 Ok(())
             }
+            UiAction::Annotate { .. } | UiAction::ClearOverlay => Ok(()),
         };
         if res.is_ok() {
             self.frame_slot.mark_input_injected_after(pre_seq);

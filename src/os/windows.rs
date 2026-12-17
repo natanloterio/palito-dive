@@ -274,6 +274,8 @@ impl OsAdapter for WindowsAdapter {
                 std::thread::sleep(std::time::Duration::from_millis(*millis));
                 None
             }
+            UiAction::Annotate { coord, .. } => Some(self.map_coord(*coord)),
+            UiAction::ClearOverlay => None,
         };
 
         #[cfg(target_os = "windows")]

@@ -229,6 +229,8 @@ impl OsAdapter for X11Adapter {
                 std::thread::sleep(std::time::Duration::from_millis(*millis));
                 None
             }
+            UiAction::Annotate { coord, .. } => Some(map_normalized_to_x11_root(*coord, region)),
+            UiAction::ClearOverlay => None,
         };
 
         #[cfg(target_os = "linux")]

@@ -230,6 +230,10 @@ impl OsAdapter for MacOsAdapter {
                 std::thread::sleep(std::time::Duration::from_millis(*millis));
                 None
             }
+            UiAction::Annotate { coord, .. } => {
+                Some(map_normalized_to_macos_points(*coord, region))
+            }
+            UiAction::ClearOverlay => None,
         };
 
         #[cfg(target_os = "macos")]
