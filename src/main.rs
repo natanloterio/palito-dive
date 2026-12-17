@@ -8,7 +8,7 @@ use palito_dive::agent::{
 use palito_dive::doctor::run_doctor;
 use palito_dive::jepa::{JepaDecisionGrounder, SafetensorsVJepa2Encoder, VJepa2Config};
 use palito_dive::os::wayland::{WaylandAdapter, WaylandSessionConfig};
-use palito_dive::os::{OsAdapter, PlatformAdapterFactory};
+use palito_dive::os::{BridgeOsAdapter, OsAdapter, PlatformAdapterFactory};
 use palito_dive::ui::IslandSharedState;
 use palito_dive::voice::{VoiceConfig, VoiceController, VoiceTurnEvent};
 use std::fs;
@@ -58,6 +58,10 @@ struct Cli {
     /// Disable the always-on-top Floating Island GUI window (useful for headless/CI runs).
     #[arg(long, default_value_t = false)]
     no_gui: bool,
+
+    /// Connect to a TCP + /dev/shm evaluation bridge (HOST:PORT) instead of live desktop portals.
+    #[arg(long, value_name = "ADDR")]
+    eval_bridge: Option<String>,
 
     /// Print the startup banner (active OsAdapter, ModelManager roles, Kill Switch info) and exit without connecting to live desktop portals or running an instruction.
     #[arg(long, default_value_t = false)]
@@ -266,7 +270,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let manager = ModelManager::from_manifest(resolved.clone())?;
     let agent = Arc::new(UnifiedSingleModelAgent::new(Arc::clone(&manager)).with_debug(cli.debug));
 
-    let (os, adapter_desc) = connect_wayland_adapter(WaylandSessionConfig::default())?;
+    let (os, adapter_desc): (Arc<dyn OsAdapter>, String) = match cli.eval_bridge.as_deref() {
+        Some(addr) => (
+            Arc::new(BridgeOsAdapter::connect(addr)?) as Arc<dyn OsAdapter>,
+            format!("eval-bridge ({addr})"),
+        ),
+        None => connect_wayland_adapter(WaylandSessionConfig::default())?,
+    };
     print_startup_banner(
         &adapter_desc,
         &resolved,
@@ -302,14 +312,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let cli_instruction = cli.instruction.filter(|s| !s.trim().is_empty());
 
-    #[cfg(feature = "gui")]
-    if !cli.no_gui && cli_instruction.is_none() {
-        return run_interactive_floating_island(
+    let interactive_mode = cli_instruction.is_none()
+        && ((cfg!(feature = "gui") && !cli.no_gui) || cli.voice || cli.eval_bridge.is_some());
+    if interactive_mode {
+        return run_interactive_session(
             manager,
             session,
             cli.voice,
             cli.mic_muted,
             tts_configured,
+            cli.no_gui || !cfg!(feature = "gui"),
         );
     }
 
@@ -402,16 +414,46 @@ fn spoken_confirmation_for_stop_reason(reason: SessionStopReason) -> &'static st
     }
 }
 
-#[cfg(feature = "gui")]
-fn run_interactive_floating_island(
+fn run_headless_interactive_wait(
+    island: &IslandSharedState,
+    kill_switch: &palito_dive::os::KillSwitchFlag,
+) {
+    println!(
+        "[{}] [palito-dive] Headless interactive mode ready (close stdin or trigger kill switch to exit).",
+        palito_dive::log_ts()
+    );
+    let eof_island = island.clone();
+    let _ = std::thread::Builder::new()
+        .name("palito-dive-stdin-eof".to_string())
+        .spawn(move || {
+            let mut stdin = io::stdin();
+            let mut buf = [0u8; 1];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        eof_island.request_close();
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+
+    while !island.should_close() && !kill_switch.is_cancelled() {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn run_interactive_session(
     manager: Arc<ModelManager>,
     session: Arc<DiveSession>,
     voice_enabled: bool,
     mic_muted: bool,
     tts_configured: bool,
+    no_gui: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let island = IslandSharedState::new(CancelFlag::new())
-        .with_kill_switch(session.os().kill_switch_flag());
+    let kill_switch = session.os().kill_switch_flag();
+    let island = IslandSharedState::new(CancelFlag::new()).with_kill_switch(kill_switch.clone());
     island.set_mic_muted(mic_muted);
     island.set_recording_screen(false);
     island.set_mic_active(false);
@@ -821,11 +863,24 @@ fn run_interactive_floating_island(
             }
         })?;
 
-    println!(
-        "[{}] [palito-dive] Floating Island interactive mode ready. Type a command in the pill or click KILL SWITCH while idle to exit.",
-        palito_dive::log_ts()
-    );
-    let ui_res = palito_dive::ui::run_floating_island_window(island.clone());
+    #[cfg(feature = "gui")]
+    let ui_res: Result<(), Box<dyn std::error::Error>> = if !no_gui {
+        println!(
+            "[{}] [palito-dive] Floating Island interactive mode ready. Type a command in the pill or click KILL SWITCH while idle to exit.",
+            palito_dive::log_ts()
+        );
+        palito_dive::ui::run_floating_island_window(island.clone()).map_err(Into::into)
+    } else {
+        run_headless_interactive_wait(&island, &kill_switch);
+        Ok(())
+    };
+
+    #[cfg(not(feature = "gui"))]
+    let ui_res: Result<(), Box<dyn std::error::Error>> = {
+        let _ = no_gui;
+        run_headless_interactive_wait(&island, &kill_switch);
+        Ok(())
+    };
 
     #[cfg(feature = "mic")]
     mic_cancel.cancel();
