@@ -785,7 +785,10 @@ where
 
     let err_device = device_name.clone();
     let err_fn = move |err: cpal::StreamError| {
-        eprintln!("[palito-dive] microphone stream error on '{err_device}': {err}");
+        eprintln!(
+            "[{}] [palito-dive] microphone stream error on '{err_device}': {err}",
+            crate::log_ts()
+        );
     };
 
     let cb_cancel = cancel.clone();
