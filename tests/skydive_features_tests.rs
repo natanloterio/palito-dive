@@ -339,6 +339,43 @@ fn sensitive_destructive_button_triggers_safeguard_pause_without_clicking() {
         "explicitly confirmed instruction must bypass safeguard"
     );
 
+    // Intermediate navigation click under a destructive instruction must NOT false-positive.
+    let nav_plan = PlanStep {
+        thought: "Navigate to account settings first".into(),
+        target_desc: "Account Settings link".into(),
+        action: "click".into(),
+        text: None,
+    };
+    assert!(
+        is_sensitive_destructive_step("Open Account Settings and delete account", &nav_plan)
+            .is_none(),
+        "intermediate navigation click on benign target_desc must not trigger safeguard"
+    );
+
+    // Non-submit key_press (e.g. Tab) under a destructive instruction must NOT false-positive.
+    let tab_plan = PlanStep {
+        thought: "Move focus with Tab".into(),
+        target_desc: "Delete Account Permanently button".into(),
+        action: "key_press".into(),
+        text: Some("Tab".into()),
+    };
+    assert!(
+        is_sensitive_destructive_step("Click Delete Account Permanently", &tab_plan).is_none(),
+        "non-submit key_press('Tab') must not trigger safeguard"
+    );
+
+    // Submit key_press (Enter) under a destructive instruction MUST trigger safeguard.
+    let enter_plan = PlanStep {
+        thought: "Confirm focused delete button".into(),
+        target_desc: "Delete Account Permanently button".into(),
+        action: "key_press".into(),
+        text: Some("Enter".into()),
+    };
+    assert!(
+        is_sensitive_destructive_step("Click Delete Account Permanently", &enter_plan).is_some(),
+        "submit key_press('Enter') on destructive target must trigger safeguard"
+    );
+
     // Unconfirmed run: must stop with SafeguardPaused, inject Annotate warning, 0 clicks.
     let os_unconfirmed = Arc::new(MockOsAdapter::with_frame(test_frame(1)));
     let planner_unconfirmed = Arc::new(SequencePlanner::new(vec![destructive_plan.clone()]));

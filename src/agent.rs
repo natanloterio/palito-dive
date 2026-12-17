@@ -155,7 +155,10 @@ impl ActionSchema {
                 coord,
                 label: self
                     .text
-                    .clone()
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
                     .or_else(|| Some(self.target_desc.clone())),
             })),
             "clear_overlay" => Ok(Some(UiAction::ClearOverlay)),
@@ -1164,7 +1167,8 @@ pub fn is_pointer_action(action: &str) -> bool {
 }
 
 /// Detects unconfirmed permanent deletion / destructive actions on `click`, `double_click`, or
-/// `key_press` steps so [`DiveSession`] can annotate the target and pause for human review.
+/// submit `key_press` (`Enter`/`Return`) steps so [`DiveSession`] can annotate the target and
+/// pause for human review without blocking intermediate navigation or non-submit keypresses.
 pub fn is_sensitive_destructive_step(instruction: &str, plan: &PlanStep) -> Option<&'static str> {
     let action = plan.action.trim().to_ascii_lowercase();
     if !matches!(action.as_str(), "click" | "double_click" | "key_press") {
@@ -1174,7 +1178,27 @@ pub fn is_sensitive_destructive_step(instruction: &str, plan: &PlanStep) -> Opti
     if instr_lower.contains("confirmed") {
         return None;
     }
-    let combined = format!("{} {}", plan.target_desc.to_ascii_lowercase(), instr_lower);
+
+    let haystack = if action == "key_press" {
+        let key = plan
+            .text
+            .as_deref()
+            .unwrap_or(&plan.target_desc)
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(key.as_str(), "enter" | "return" | "kp_enter") {
+            return None;
+        }
+        format!("{} {}", plan.target_desc.to_ascii_lowercase(), instr_lower)
+    } else {
+        let target = plan.target_desc.trim();
+        if !target.is_empty() && !target.eq_ignore_ascii_case("none") {
+            target.to_ascii_lowercase()
+        } else {
+            instr_lower
+        }
+    };
+
     const SENSITIVE_PHRASES: &[&str] = &[
         "delete account",
         "permanently delete",
@@ -1187,7 +1211,7 @@ pub fn is_sensitive_destructive_step(instruction: &str, plan: &PlanStep) -> Opti
     SENSITIVE_PHRASES
         .iter()
         .copied()
-        .find(|&phrase| combined.contains(phrase))
+        .find(|&phrase| haystack.contains(phrase))
 }
 
 /// Main desktop agent loop connecting `OsAdapter`, `Planner`, `Grounder`,

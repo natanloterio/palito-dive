@@ -302,7 +302,9 @@ impl DoubleEscapeDetector {
             return false;
         }
         if let Some(prev) = self.last_escape
-            && now.saturating_duration_since(prev) <= self.window
+            && now
+                .checked_duration_since(prev)
+                .is_some_and(|d| d <= self.window)
         {
             self.last_escape = None;
             return true;
