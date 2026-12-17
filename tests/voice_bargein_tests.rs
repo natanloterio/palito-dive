@@ -1025,3 +1025,23 @@ fn test_voice_controller_pads_short_utterance_to_whisper_30s_window() {
         "short utterances must be zero-padded to 30s (480,000 samples) for Whisper STT"
     );
 }
+
+#[test]
+fn test_adaptive_vad_threshold_scales_above_usb_webcam_noise_floor() {
+    use palito_dive::voice::compute_adaptive_vad_threshold;
+
+    // Quiet headset mic (ambient_rms = 0.004) clamps up to floor 0.015.
+    let quiet = compute_adaptive_vad_threshold(0.004);
+    assert!(
+        (quiet - 0.015).abs() < 1e-4,
+        "expected 0.015 floor for ultra-quiet mic, got {quiet}"
+    );
+
+    // High-gain USB webcam mic (ambient_rms = 0.035, e.g. Streamplify CAM at 94% gain)
+    // must scale to ~0.084 (2.4x ambient) rather than clamping to 0.045 and latching VAD open.
+    let webcam = compute_adaptive_vad_threshold(0.035);
+    assert!(
+        webcam >= 0.08 && webcam <= 0.10,
+        "expected ~0.084 threshold for 0.035 webcam noise floor, got {webcam}"
+    );
+}

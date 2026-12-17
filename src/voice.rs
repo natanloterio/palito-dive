@@ -23,9 +23,23 @@ pub const VOICE_FRAME_SAMPLES: usize = 320;
 /// required by OpenAI Whisper's positional embeddings so short utterances do not trigger `<|nospeech|>`.
 pub const WHISPER_CHUNK_SAMPLES: usize = (VOICE_SAMPLE_RATE_HZ as usize) * 30;
 
+/// Compute the adaptive VAD energy threshold from calibrated ambient room RMS.
+///
+/// Scales by `2.4x` above `ambient_rms` with a `0.015` quiet-room floor and `0.25` ceiling so
+/// high-gain USB/webcam microphones (`ambient_rms ~ 0.03–0.06`) do not clamp too low and latch
+/// VAD open on room fan noise.
+pub fn compute_adaptive_vad_threshold(ambient_rms: f32) -> f32 {
+    let clean = if ambient_rms.is_finite() && ambient_rms > 0.0 {
+        ambient_rms
+    } else {
+        0.0
+    };
+    (clean * 2.4).clamp(0.015, 0.25)
+}
+
 /// Prepare a captured 16 kHz mono utterance for Whisper STT:
 /// 1. Removes any residual DC offset across the utterance,
-/// 2. Peak-normalizes quiet microphone captures (`peak > 0.005`, up to `25x` gain) to `0.85`,
+/// 2. Peak-normalizes quiet microphone captures (`peak > 0.005`, up to `12x` gain) to `0.85`,
 /// 3. Pads (with trailing `0.0` silence) or trims to [`WHISPER_CHUNK_SAMPLES`] (`30.0s`).
 pub fn prepare_whisper_pcm(raw_pcm: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0f32; WHISPER_CHUNK_SAMPLES];
@@ -49,7 +63,7 @@ pub fn prepare_whisper_pcm(raw_pcm: &[f32]) -> Vec<f32> {
     }
 
     if peak > 0.005 {
-        let gain = (0.85 / peak).min(25.0);
+        let gain = (0.85 / peak).min(12.0);
         for s in &mut out[..copy_len] {
             *s = (*s * gain).clamp(-1.0, 1.0);
         }
