@@ -365,10 +365,9 @@ fn should_focus_target_before_type(plan: &PlanStep, history: &[ActionSchema]) ->
     if target.is_empty() || target.eq_ignore_ascii_case("none") {
         return false;
     }
-    let Some(text) = plan.text.as_deref().map(str::trim) else {
-        return false;
-    };
-    if text.is_empty() || text.eq_ignore_ascii_case(target) {
+    if let Some(text) = plan.text.as_deref().map(str::trim)
+        && (text.is_empty() || text.eq_ignore_ascii_case(target))
+    {
         return false;
     }
     for prev in history.iter().rev() {
@@ -1214,6 +1213,34 @@ pub fn is_sensitive_destructive_step(instruction: &str, plan: &PlanStep) -> Opti
         .find(|&phrase| haystack.contains(phrase))
 }
 
+/// Returns `true` when the user instruction asks only to show/point/highlight a UI element
+/// without clicking it (Visual Guide Mode).
+pub fn is_visual_guide_only_instruction(instruction: &str) -> bool {
+    if is_clear_overlay_instruction(instruction) {
+        return false;
+    }
+    let lower = instruction.trim().to_ascii_lowercase();
+    lower.contains("without clicking")
+        || lower.contains("don't click")
+        || lower.contains("do not click")
+        || lower.starts_with("show me where ")
+        || lower.starts_with("point to ")
+        || lower.starts_with("highlight where ")
+}
+
+/// Returns `true` when the user instruction asks to clear, remove, or hide screen
+/// annotations, overlays, or drawings.
+pub fn is_clear_overlay_instruction(instruction: &str) -> bool {
+    let lower = instruction.trim().to_ascii_lowercase();
+    let has_verb = lower.contains("clear") || lower.contains("remove") || lower.contains("hide");
+    let has_noun = lower.contains("annotation")
+        || lower.contains("annotations")
+        || lower.contains("overlay")
+        || lower.contains("drawing")
+        || lower.contains("drawings");
+    has_verb && has_noun
+}
+
 /// Main desktop agent loop connecting `OsAdapter`, `Planner`, `Grounder`,
 /// Kill Switch cancellation, and optional local trajectory recording.
 pub struct DiveSession {
@@ -1353,6 +1380,32 @@ impl DiveSession {
                 ));
             }
 
+            if is_visual_guide_only_instruction(instruction)
+                && history
+                    .iter()
+                    .any(|h| h.action.trim().eq_ignore_ascii_case("annotate"))
+            {
+                return Ok(self.finish_report(
+                    SessionStopReason::Completed,
+                    history,
+                    trajectory_path,
+                    session_start,
+                ));
+            }
+
+            if is_clear_overlay_instruction(instruction)
+                && history
+                    .iter()
+                    .any(|h| h.action.trim().eq_ignore_ascii_case("clear_overlay"))
+            {
+                return Ok(self.finish_report(
+                    SessionStopReason::Completed,
+                    history,
+                    trajectory_path,
+                    session_start,
+                ));
+            }
+
             let t_cap = Instant::now();
             let frame = self.os.capture_frame()?;
             if self.debug {
@@ -1397,27 +1450,92 @@ impl DiveSession {
             }
 
             let t_plan = Instant::now();
-            let mut plan = match self.planner.plan(instruction, &frame, &history, &cancel) {
-                Ok(plan) => plan,
-                Err(AgentError::Cancelled)
-                | Err(AgentError::Manager(ManagerError::Cancelled)) => {
-                    cancel.cancel();
-                    let _ = self.os.flush_pending_input();
-                    return Ok(self.finish_report(
-                        SessionStopReason::Cancelled,
-                        history,
-                        trajectory_path,
-                        session_start,
-                    ));
+            let instruction_lower = instruction.trim().to_ascii_lowercase();
+            let mut plan = if is_clear_overlay_instruction(instruction)
+                && history.is_empty()
+                && !instruction_lower.contains(" and ")
+                && !instruction_lower.contains(" then ")
+            {
+                PlanStep {
+                    thought: "Clear screen overlay annotations".to_string(),
+                    target_desc: "overlay".to_string(),
+                    action: "clear_overlay".to_string(),
+                    text: None,
                 }
-                Err(err) => return Err(err),
+            } else {
+                match self.planner.plan(instruction, &frame, &history, &cancel) {
+                    Ok(plan) => plan,
+                    Err(AgentError::Cancelled)
+                    | Err(AgentError::Manager(ManagerError::Cancelled)) => {
+                        cancel.cancel();
+                        let _ = self.os.flush_pending_input();
+                        return Ok(self.finish_report(
+                            SessionStopReason::Cancelled,
+                            history,
+                            trajectory_path,
+                            session_start,
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+
+            if is_clear_overlay_instruction(instruction)
+                && history.is_empty()
+                && plan.action.trim().eq_ignore_ascii_case("done")
+            {
+                plan.thought = "Clear screen overlay annotations".to_string();
+                plan.action = "clear_overlay".to_string();
+                plan.text = None;
+            }
+
+            if is_visual_guide_only_instruction(instruction)
+                && matches!(
+                    plan.action.trim().to_ascii_lowercase().as_str(),
+                    "click" | "double_click" | "move"
+                )
+            {
+                plan.action = "annotate".to_string();
+                if plan
+                    .text
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    plan.text = Some(plan.target_desc.clone());
+                }
+            }
 
             if should_focus_target_before_type(&plan, &history) {
                 plan.thought = format!("Focus {:?} before typing ({})", plan.target_desc, plan.thought);
                 plan.action = "click".to_string();
                 plan.text = None;
+            }
+
+            if plan.action.trim().eq_ignore_ascii_case("type_text") {
+                let curr_text = plan
+                    .text
+                    .as_deref()
+                    .unwrap_or(&plan.target_desc)
+                    .trim()
+                    .to_string();
+                if !curr_text.is_empty()
+                    && let Some(prev) = history.last()
+                    && prev.action.trim().eq_ignore_ascii_case("type_text")
+                {
+                    let prev_text = prev
+                        .text
+                        .as_deref()
+                        .unwrap_or(&prev.target_desc)
+                        .trim();
+                    if prev_text.eq_ignore_ascii_case(&curr_text) {
+                        plan.thought =
+                            format!("Submit previously typed {:?} with Enter", curr_text);
+                        plan.action = "key_press".to_string();
+                        plan.text = Some("Enter".to_string());
+                    }
+                }
             }
 
             if self.debug {

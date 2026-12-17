@@ -555,15 +555,7 @@ fn run_interactive_session(
                             }
                             Err(_) => break,
                         }
-                        for _ in 0..5 {
-                            if stop_flag.load(std::sync::atomic::Ordering::Acquire)
-                                || poll_island.should_close()
-                                || poll_kill.is_cancelled()
-                            {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(15));
-                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                 })?,
         )

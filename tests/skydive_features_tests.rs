@@ -1,8 +1,8 @@
 use palito::manager::CancelFlag;
 use palito_dive::agent::{
     ActionSchema, ActionSpeed, AgentResult, DiveSession, DiveSessionConfig, Grounder, PlanStep,
-    Planner, SessionStopReason, build_planner_request_with_options, is_pointer_action,
-    is_sensitive_destructive_step,
+    Planner, SessionStopReason, build_planner_request_with_options, is_clear_overlay_instruction,
+    is_pointer_action, is_sensitive_destructive_step, is_visual_guide_only_instruction,
 };
 use palito_dive::os::bridge::{BridgeControlEvent, BridgeOsAdapter};
 use palito_dive::os::{
@@ -78,6 +78,10 @@ impl SequencePlanner {
             steps,
             idx: AtomicUsize::new(0),
         }
+    }
+
+    fn calls(&self) -> usize {
+        self.idx.load(Ordering::SeqCst)
     }
 }
 
@@ -546,4 +550,230 @@ fn bridge_poll_control_events_parses_events_and_tolerates_empty_legacy_response(
 
     drop(adapter);
     let _ = server.join();
+}
+
+#[test]
+fn type_text_none_coerces_to_click_and_duplicate_type_text_upgrades_to_enter() {
+    let os = Arc::new(MockOsAdapter::with_frame(test_frame(1)));
+    let planner = Arc::new(SequencePlanner::new(vec![
+        // Step 0: unfocused type_text with text: None must be coerced to click on "address bar".
+        PlanStep {
+            thought: "Focus and type into address bar".into(),
+            target_desc: "address bar".into(),
+            action: "type_text".into(),
+            text: None,
+        },
+        // Step 1: now focused, type wikipedia.org.
+        PlanStep {
+            thought: "Type URL".into(),
+            target_desc: "address bar".into(),
+            action: "type_text".into(),
+            text: Some("wikipedia.org".into()),
+        },
+        // Step 2: duplicate consecutive type_text("Wikipedia.org") must upgrade to key_press("Enter").
+        PlanStep {
+            thought: "Type URL again".into(),
+            target_desc: "address bar".into(),
+            action: "type_text".into(),
+            text: Some("Wikipedia.org".into()),
+        },
+        PlanStep {
+            thought: "Done".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+    let grounder = Arc::new(CountingGrounder::new(320, 60));
+
+    let session = DiveSession::new(
+        os.clone(),
+        planner,
+        grounder.clone(),
+        DiveSessionConfig {
+            max_steps: 6,
+            record_dir: None,
+        },
+    )
+    .with_max_stuck_steps(0);
+
+    let report = session
+        .run_instruction("Go to wikipedia.org")
+        .expect("session run should succeed");
+
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert_eq!(report.steps_executed, 3);
+    assert_eq!(
+        grounder.calls(),
+        1,
+        "grounder should only run for the coerced click step"
+    );
+    assert_eq!(
+        os.recorded_actions(),
+        vec![
+            UiAction::Click {
+                coord: NormalizedCoord::clamped(320, 60),
+                button: palito_dive::os::MouseButton::Left,
+            },
+            UiAction::TypeText {
+                text: "wikipedia.org".into(),
+            },
+            UiAction::KeyPress {
+                key: "Enter".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn visual_guide_only_instruction_converts_click_to_annotate_and_stops_after_one_step() {
+    assert!(is_visual_guide_only_instruction(
+        "Show me where the search bar is"
+    ));
+    assert!(is_visual_guide_only_instruction(
+        "Point to the settings icon"
+    ));
+    assert!(is_visual_guide_only_instruction(
+        "Highlight where the submit button is"
+    ));
+    assert!(is_visual_guide_only_instruction(
+        "Locate the address bar without clicking"
+    ));
+    assert!(is_visual_guide_only_instruction(
+        "Find the login button, don't click it"
+    ));
+    assert!(is_visual_guide_only_instruction(
+        "Locate the menu, do not click"
+    ));
+    assert!(!is_visual_guide_only_instruction(
+        "Click the search bar and type Rust"
+    ));
+
+    let os = Arc::new(MockOsAdapter::with_frame(test_frame(1)));
+    let planner = Arc::new(SequencePlanner::new(vec![
+        PlanStep {
+            thought: "Locate the search bar".into(),
+            target_desc: "Search bar".into(),
+            action: "click".into(),
+            text: None,
+        },
+        // Must never be reached because visual-guide-only stops before calling planner a second time.
+        PlanStep {
+            thought: "Should not be called".into(),
+            target_desc: "Search bar".into(),
+            action: "click".into(),
+            text: None,
+        },
+    ]));
+    let grounder = Arc::new(CountingGrounder::new(512, 180));
+
+    let session = DiveSession::new(
+        os.clone(),
+        planner.clone(),
+        grounder.clone(),
+        DiveSessionConfig {
+            max_steps: 6,
+            record_dir: None,
+        },
+    )
+    .with_max_stuck_steps(0);
+
+    let report = session
+        .run_instruction("Show me where the search bar is without clicking")
+        .expect("visual guide run should succeed");
+
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert_eq!(report.steps_executed, 1);
+    assert_eq!(
+        planner.calls(),
+        1,
+        "planner must not be called a second time after annotate in guide-only mode"
+    );
+    assert_eq!(grounder.calls(), 1);
+
+    let actions = os.recorded_actions();
+    assert_eq!(
+        actions,
+        vec![UiAction::Annotate {
+            coord: NormalizedCoord::clamped(512, 180),
+            label: Some("Search bar".into()),
+        }]
+    );
+}
+
+#[test]
+fn clear_overlay_instruction_converts_premature_done_and_completes_immediately() {
+    assert!(is_clear_overlay_instruction("Clear all annotations"));
+    assert!(is_clear_overlay_instruction("Remove the overlay"));
+    assert!(is_clear_overlay_instruction("Hide screen drawings"));
+    assert!(!is_clear_overlay_instruction("Open settings"));
+
+    // Multi-clause instruction (contains " and ") goes through Planner; premature "done" on empty
+    // history must be converted to UiAction::ClearOverlay, then complete without a second Planner call.
+    let os_multi = Arc::new(MockOsAdapter::with_frame(test_frame(1)));
+    let planner_multi = Arc::new(SequencePlanner::new(vec![
+        PlanStep {
+            thought: "Nothing visible to clear".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+        PlanStep {
+            thought: "Should not be called".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+    let grounder_multi = Arc::new(CountingGrounder::new(500, 500));
+
+    let session_multi = DiveSession::new(
+        os_multi.clone(),
+        planner_multi.clone(),
+        grounder_multi.clone(),
+        DiveSessionConfig {
+            max_steps: 4,
+            record_dir: None,
+        },
+    )
+    .with_max_stuck_steps(0);
+
+    let report_multi = session_multi
+        .run_instruction("Clear annotations and finish up")
+        .expect("clear overlay run should succeed");
+
+    assert_eq!(report_multi.stop_reason, SessionStopReason::Completed);
+    assert_eq!(report_multi.steps_executed, 1);
+    assert_eq!(planner_multi.calls(), 1);
+    assert_eq!(grounder_multi.calls(), 0);
+    assert_eq!(os_multi.recorded_actions(), vec![UiAction::ClearOverlay]);
+
+    // Single-clause clear overlay instruction also executes UiAction::ClearOverlay once and completes.
+    let os_single = Arc::new(MockOsAdapter::with_frame(test_frame(2)));
+    let planner_single = Arc::new(SequencePlanner::new(vec![PlanStep {
+        thought: "Already clean".into(),
+        target_desc: "none".into(),
+        action: "done".into(),
+        text: None,
+    }]));
+    let grounder_single = Arc::new(CountingGrounder::new(500, 500));
+    let session_single = DiveSession::new(
+        os_single.clone(),
+        planner_single,
+        grounder_single.clone(),
+        DiveSessionConfig {
+            max_steps: 4,
+            record_dir: None,
+        },
+    )
+    .with_max_stuck_steps(0);
+
+    let report_single = session_single
+        .run_instruction("Clear all annotations")
+        .expect("single-clause clear overlay run should succeed");
+
+    assert_eq!(report_single.stop_reason, SessionStopReason::Completed);
+    assert_eq!(report_single.steps_executed, 1);
+    assert_eq!(grounder_single.calls(), 0);
+    assert_eq!(os_single.recorded_actions(), vec![UiAction::ClearOverlay]);
 }
