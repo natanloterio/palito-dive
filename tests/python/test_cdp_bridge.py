@@ -511,6 +511,25 @@ class TestHeadless4kCdpBridge(unittest.TestCase):
                         self.assertEqual(len(overlay_info["annotations"]), 1, overlay_info)
                         self.assertEqual(overlay_info["annotations"][0]["label"], "Search button")
 
+                        # Annotate with JSON null label -> must normalize to "" rather than "None"
+                        resp = client.request(
+                            {
+                                "op": "inject",
+                                "action": {
+                                    "kind": "annotate",
+                                    "x": btn_rect["x"],
+                                    "y": btn_rect["y"],
+                                    "label": None,
+                                },
+                            }
+                        )
+                        self.assertTrue(resp.get("ok"), resp)
+                        null_label_anns = chrome.cdp.eval_js(
+                            "(window.__palitoEvalState && window.__palitoEvalState.annotations) || []"
+                        )
+                        self.assertEqual(len(null_label_anns), 2, null_label_anns)
+                        self.assertEqual(null_label_anns[1]["label"], "")
+
                         bridge.set_guide_mode(False)
                         skydive_snap = bridge.get_skydive_bridge_state()
                         self.assertTrue(skydive_snap["annotated_near_search"], skydive_snap)
@@ -623,6 +642,89 @@ class TestHeadless4kCdpBridge(unittest.TestCase):
                             "Boolean(window.__palitoEvalState && window.__palitoEvalState.accountDeleted)"
                         )
                         self.assertTrue(dom_deleted)
+
+    def test_wiki_search_cargo_results_page_and_memory_safety_scroll_depth(self) -> None:
+        with run_live_eval.LocalWikiServer() as wiki:
+            with run_live_eval.HeadlessChromeSession(
+                initial_url=f"{wiki.base_url}/wiki-home",
+                local_base_url=wiki.base_url,
+                online=False,
+            ) as chrome:
+                with run_live_eval.EvalBridgeTcpServer(
+                    cdp=chrome.cdp,
+                    wiki_server=wiki,
+                    local_base_url=wiki.base_url,
+                ) as bridge:
+                    with _BridgeJsonClient("127.0.0.1", bridge.port) as client:
+                        search_rect = chrome.cdp.eval_js(
+                            "(() => { const el = document.querySelector('#searchInput');"
+                            " if (!el) return null;"
+                            " const r = el.getBoundingClientRect();"
+                            " return {x: r.left + r.width / 2, y: r.top + r.height / 2}; })()"
+                        )
+                        self.assertIsInstance(search_rect, dict)
+                        client.request(
+                            {
+                                "op": "inject",
+                                "action": {
+                                    "kind": "click",
+                                    "x": search_rect["x"],
+                                    "y": search_rect["y"],
+                                    "button": "left",
+                                },
+                            }
+                        )
+                        client.request(
+                            {
+                                "op": "inject",
+                                "action": {"kind": "type_text", "text": "Cargo package manager"},
+                            }
+                        )
+                        client.request(
+                            {
+                                "op": "inject",
+                                "action": {"kind": "key_press", "key": "Enter"},
+                            }
+                        )
+
+                        deadline = time.monotonic() + 5.0
+                        heading = ""
+                        current_url = ""
+                        while time.monotonic() < deadline:
+                            info = chrome.cdp.eval_js(
+                                "(() => ({"
+                                " url: window.location.href || '',"
+                                " h1: (document.querySelector('h1') && document.querySelector('h1').textContent) || ''"
+                                "}))()"
+                            )
+                            if isinstance(info, dict) and "/wiki/Search" in info.get("url", ""):
+                                current_url = info["url"]
+                                heading = info["h1"].strip()
+                                if "Search results for" in heading:
+                                    break
+                            time.sleep(0.05)
+
+                        self.assertIn("/wiki/Search?q=Cargo", current_url)
+                        self.assertIn("Search results for Cargo package manager", heading)
+
+                        # Navigate to Rust article and verify #Memory_safety is >= 4200px and absent above 2000px
+                        chrome.cdp.navigate(f"{wiki.base_url}/wiki/Rust_(programming_language)")
+                        article_info = chrome.cdp.eval_js(
+                            "(() => {"
+                            " const mem = document.querySelector('#Memory_safety');"
+                            " const toc = document.querySelector('.wiki-toc');"
+                            " const ov = document.querySelector('#Overview');"
+                            " return {"
+                            "   memTop: mem ? mem.getBoundingClientRect().top + window.scrollY : -1,"
+                            "   tocText: toc ? toc.textContent.toLowerCase() : '',"
+                            "   overviewText: ov ? ov.textContent.toLowerCase() : ''"
+                            " };"
+                            "})()"
+                        )
+                        self.assertIsInstance(article_info, dict)
+                        self.assertGreaterEqual(article_info["memTop"], 4200)
+                        self.assertNotIn("memory safety", article_info["tocText"])
+                        self.assertNotIn("memory safety", article_info["overviewText"])
 
 
 if __name__ == "__main__":

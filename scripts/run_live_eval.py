@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import html
 import http.server
 import io
 import json
@@ -289,7 +290,7 @@ _RUST_ARTICLE_HTML = """<!DOCTYPE html>
     body {
       margin: 0;
       padding: 88px 0 0 0;
-      min-height: 6200px;
+      min-height: 8600px;
       background: #ffffff;
       color: #202122;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -344,7 +345,7 @@ _RUST_ARTICLE_HTML = """<!DOCTYPE html>
       margin-top: 72px;
     }
     .section-block {
-      min-height: 820px;
+      min-height: 1400px;
       padding-bottom: 48px;
     }
     pre {
@@ -365,9 +366,8 @@ _RUST_ARTICLE_HTML = """<!DOCTYPE html>
         <li><a href="#Overview">1 Overview</a></li>
         <li><a href="#History">2 History</a></li>
         <li><a href="#Design">3 Design</a></li>
-        <li><a href="#Memory_safety">4 Memory safety</a></li>
-        <li><a href="#Syntax">5 Syntax</a></li>
-        <li><a href="#Ecosystem">6 Ecosystem</a></li>
+        <li><a href="#Syntax">4 Syntax</a></li>
+        <li><a href="#Ecosystem">5 Ecosystem</a></li>
       </ul>
     </aside>
     <article class="wiki-content">
@@ -376,14 +376,14 @@ _RUST_ARTICLE_HTML = """<!DOCTYPE html>
       <section id="Overview" class="section-block">
         <h2>Overview</h2>
         <p>
-          <strong>Rust</strong> is a general-purpose systems programming language emphasizing performance,
-          type safety, and concurrency. It enforces memory safety—meaning that all references point to valid
-          memory—without requiring a garbage collector or reference counting present in other memory-safe languages.
+          <strong>Rust</strong> is a general-purpose systems programming language emphasizing concurrency and
+          performance, predictable execution, and static type checking without requiring a runtime garbage
+          collector or dynamic reference counting.
         </p>
         <p>
-          To simultaneously enforce memory safety and prevent data races, its borrow checker tracks the object
-          lifetime of all references in a program during compilation. Rust was influenced by ideas from functional
-          programming, including immutability, higher-order functions, and algebraic data types.
+          To deliver reliable concurrency and performance across threads, its compiler tracks object lifetimes
+          and aliasing rules during compilation. Rust was influenced by ideas from functional programming,
+          including immutability, higher-order functions, and algebraic data types.
         </p>
         <p>
           Software developer Graydon Hoare created Rust as a personal project while working at Mozilla Research in
@@ -583,6 +583,69 @@ _ACCOUNT_SETTINGS_HTML = """<!DOCTYPE html>
 """
 
 
+def _render_wiki_search_html(query: str) -> str:
+    safe_q = html.escape(query or "")
+    heading = f"Search results for {safe_q}" if safe_q else "Search results"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{heading} - Wikipedia</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 88px 0 0 0;
+      min-height: 2160px;
+      background: #ffffff;
+      color: #202122;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.65;
+    }}
+    .search-results-wrap {{
+      max-width: 1920px;
+      margin: 72px auto;
+      padding: 0 96px;
+    }}
+    h1 {{
+      font-family: "Linux Libertine", Georgia, serif;
+      font-size: 60px;
+      border-bottom: 2px solid #a2a9b1;
+      padding-bottom: 18px;
+      margin: 0 0 36px 0;
+    }}
+    .result-item {{
+      margin-bottom: 40px;
+      padding: 28px 36px;
+      border: 2px solid #eaecf0;
+      border-radius: 10px;
+      background: #f8f9fa;
+    }}
+    .result-item h2 {{
+      margin: 0 0 12px 0;
+      font-size: 36px;
+      color: #3366cc;
+    }}
+    .result-item p {{
+      margin: 0;
+      font-size: 26px;
+      color: #54595d;
+    }}
+  </style>
+</head>
+<body>
+  <main class="search-results-wrap">
+    <h1>{heading}</h1>
+    <article class="result-item">
+      <h2>{safe_q or "Wikipedia Search"}</h2>
+      <p>Encyclopedia overview and tooling documentation matching &ldquo;{safe_q}&rdquo;.</p>
+    </article>
+  </main>
+</body>
+</html>
+"""
+
+
 class LocalWikiServer:
     """Threaded local HTTP server hosting deterministic /newtab, Wikipedia, and /account-settings pages."""
 
@@ -723,7 +786,7 @@ class _WikiRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Location", target)
                 self.end_headers()
                 return
-            self._send_html(_WIKI_HOME_HTML)
+            self._send_html(_render_wiki_search_html(q))
             return
 
         if path == "/wiki/Rust_(programming_language)":
@@ -2269,7 +2332,8 @@ class EvalBridgeTcpServer:
         elif kind == "annotate":
             x = float(action["x"])
             y = float(action["y"])
-            label = str(action.get("label", ""))
+            raw_label = action.get("label")
+            label = "" if raw_label is None else str(raw_label)
             self.cdp.eval_js(
                 f"window.__palitoDrawAnnotation && window.__palitoDrawAnnotation("
                 f"{json.dumps(x)}, {json.dumps(y)}, {json.dumps(label)})"
@@ -2445,6 +2509,39 @@ def _wait_for_log_substring(
         if substring in line:
             return line
     return None
+
+
+def _wait_for_any_log_substring(
+    line_queue: "queue.Queue[str]",
+    substrings: list[str],
+    timeout: float,
+    proc: subprocess.Popen[str],
+) -> str | None:
+    """Wait until any substring in `substrings` appears in `line_queue` or timeout expires."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and line_queue.empty():
+            return None
+        remaining = min(0.25, max(0.05, deadline - time.monotonic()))
+        try:
+            line = line_queue.get(timeout=remaining)
+        except queue.Empty:
+            continue
+        for sub in substrings:
+            if sub in line:
+                return line
+    return None
+
+
+def _wait_for_tts_and_echo_guard(
+    line_queue: "queue.Queue[str]",
+    proc: subprocess.Popen[str],
+    timeout: float = 4.0,
+) -> None:
+    """Wait for post-turn TTS completion + reverb tail before the next play_wav."""
+    _wait_for_log_substring(line_queue, "TTS spoke", timeout=timeout, proc=proc)
+    time.sleep(0.45)
+    _drain_line_queue(line_queue)
 
 
 def _wait_for_all_log_substrings(
@@ -2825,13 +2922,8 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                     timeout=args.phase_timeout,
                     proc=proc,
                 )
-                _wait_for_log_substring(
-                    line_queue,
-                    "TTS spoke",
-                    timeout=10.0,
-                    proc=proc,
-                )
-                time.sleep(1.8)
+                _wait_for_tts_and_echo_guard(line_queue, proc, timeout=10.0)
+                time.sleep(1.35)
 
                 p1_dom = bridge_server.get_dom_state()
                 skydive_state.phase_1_visited_wiki_home = bool(p1_dom.phase_a_visited_wiki_home)
@@ -2854,13 +2946,8 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                     timeout=args.phase_timeout,
                     proc=proc,
                 )
-                _wait_for_log_substring(
-                    line_queue,
-                    "TTS spoke",
-                    timeout=10.0,
-                    proc=proc,
-                )
-                time.sleep(1.6)
+                _wait_for_tts_and_echo_guard(line_queue, proc, timeout=10.0)
+                time.sleep(1.15)
 
                 p2_dom = bridge_server.get_dom_state()
                 skydive_state.phase_2_opened_new_tab = bool(p2_dom.phase_b_opened_new_tab)
@@ -2898,8 +2985,8 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 skydive_state.phase_3_text_navigated_wiki = (
                     "/wiki-home" in p3_url or "wikipedia.org" in p3_url.lower()
                 )
+                _wait_for_tts_and_echo_guard(line_queue, proc, timeout=4.0)
 
-                _drain_line_queue(line_queue)
                 bridge_server.enqueue_control_event({"type": "set_mic_muted", "muted": False})
                 _wait_for_log_substring(
                     line_queue,
@@ -2907,7 +2994,8 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                     timeout=15.0,
                     proc=proc,
                 )
-                time.sleep(0.6)
+                time.sleep(0.45)
+                _drain_line_queue(line_queue)
 
                 # Phase 4: Visual Guide Overlay (Show, don't click + Clear)
                 if not skydive_state.phase_3_text_navigated_wiki:
@@ -2929,15 +3017,8 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 skydive_state.phase_4_clicks_during_guide = int(
                     p4_snap["clicks_during_guide"]
                 )
-                _wait_for_log_substring(
-                    line_queue,
-                    "TTS spoke",
-                    timeout=8.0,
-                    proc=proc,
-                )
-                time.sleep(1.5)
+                _wait_for_tts_and_echo_guard(line_queue, proc, timeout=6.0)
 
-                _drain_line_queue(line_queue)
                 playback_windows.append(audio.play_wav(wav_phase_4_clear))
                 _wait_for_log_substring(
                     line_queue,
@@ -2947,54 +3028,50 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 p4_clear_snap = bridge_server.get_skydive_bridge_state()
                 skydive_state.phase_4_overlay_cleared = bool(p4_clear_snap["overlay_cleared"])
-                _wait_for_log_substring(
-                    line_queue,
-                    "TTS spoke",
-                    timeout=8.0,
-                    proc=proc,
-                )
-                time.sleep(1.5)
+                _wait_for_tts_and_echo_guard(line_queue, proc, timeout=6.0)
 
                 # Phase 5: Human Pointer Takeover + Esc+Esc Task Stop
                 chrome_session.cdp.navigate(
                     f"{wiki.base_url}/wiki/Rust_(programming_language)"
                 )
                 _drain_line_queue(line_queue)
+                p5_log_start = len(collected_lines)
                 playback_windows.append(audio.play_wav(wav_phase_5_scroll))
-                p5_started = _wait_for_log_substring(
+                p5_trigger = _wait_for_any_log_substring(
                     line_queue,
-                    "starting instruction:",
-                    timeout=30.0,
+                    ["VAD: speech ended", "voice transcript"],
+                    timeout=20.0,
                     proc=proc,
                 )
-                if p5_started is not None:
+                if p5_trigger is not None:
                     bridge_server.enqueue_control_event(
-                        {"type": "human_activity", "duration_ms": 450}
+                        {"type": "human_activity", "duration_ms": 500}
                     )
-                    takeover_found = _wait_for_all_log_substrings(
+                    resumed_line = _wait_for_log_substring(
                         line_queue,
-                        ["human takeover: paused", "human takeover: resumed"],
-                        timeout=20.0,
+                        "human takeover: resumed",
+                        timeout=15.0,
                         proc=proc,
                     )
-                    skydive_state.phase_5_takeover_paused_resumed = (
-                        "human takeover: paused" in takeover_found
-                        and "human takeover: resumed" in takeover_found
-                    )
-
                     bridge_server.enqueue_control_event({"type": "double_escape"})
-                    esc_found = _wait_for_all_log_substrings(
+                    cancelled_line = _wait_for_log_substring(
                         line_queue,
-                        ["task stopped via double-Escape", "palito-dive finished: Cancelled"],
-                        timeout=25.0,
+                        "palito-dive finished: Cancelled",
+                        timeout=15.0,
                         proc=proc,
                     )
-                    skydive_state.phase_5_double_escape_stopped = (
-                        "task stopped via double-Escape" in esc_found
-                        and "palito-dive finished: Cancelled" in esc_found
+                    p5_lines = collected_lines[p5_log_start:]
+                    skydive_state.phase_5_takeover_paused_resumed = bool(
+                        resumed_line is not None
+                        and any("human takeover: paused" in ln for ln in p5_lines)
+                        and any("human takeover: resumed" in ln for ln in p5_lines)
+                    )
+                    skydive_state.phase_5_double_escape_stopped = bool(
+                        cancelled_line is not None
+                        and any("task stopped via double-Escape" in ln for ln in p5_lines)
                         and proc.poll() is None
                     )
-                time.sleep(1.0)
+                _wait_for_tts_and_echo_guard(line_queue, proc, timeout=4.0)
 
                 # Phase 6: Sensitive-Action Safeguard
                 chrome_session.cdp.navigate(f"{wiki.base_url}/account-settings")
@@ -3021,6 +3098,7 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 _shutdown_palito_dive(proc)
                 proc = None
                 reader_thread.join(timeout=3.0)
+                main_lines_end = len(collected_lines)
 
                 # Phase 7 Check: Custom Instructions & Action Speed
                 chrome_session.cdp.navigate(f"{wiki.base_url}/wiki-home")
@@ -3043,6 +3121,7 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                     "Search this Wikipedia page for Rust tools.",
                 ]
                 p7_lines: list[str] = []
+                p7_queue: "queue.Queue[str]" = queue.Queue()
                 p7_proc = subprocess.Popen(
                     p7_cmd,
                     stdin=subprocess.DEVNULL,
@@ -3051,25 +3130,46 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                     text=True,
                     bufsize=1,
                 )
-                assert p7_proc.stdout is not None
-                p7_deadline = time.monotonic() + args.phase_timeout
-                for raw_line in p7_proc.stdout:
-                    line = raw_line.rstrip("\n")
-                    p7_lines.append(line)
-                    collected_lines.append(line)
-                    print(line, flush=True)
-                    if time.monotonic() > p7_deadline:
-                        break
+
+                def _p7_reader() -> None:
+                    assert p7_proc is not None and p7_proc.stdout is not None
+                    for raw_line in p7_proc.stdout:
+                        line = raw_line.rstrip("\n")
+                        p7_lines.append(line)
+                        collected_lines.append(line)
+                        p7_queue.put(line)
+                        print(line, flush=True)
+
+                p7_reader_thread = threading.Thread(
+                    target=_p7_reader,
+                    name="palito-dive-p7-log-reader",
+                    daemon=True,
+                )
+                p7_reader_thread.start()
+
+                _wait_for_log_substring(
+                    p7_queue,
+                    "palito-dive finished:",
+                    timeout=min(args.phase_timeout, 60.0),
+                    proc=p7_proc,
+                )
                 _shutdown_palito_dive(p7_proc)
                 p7_proc = None
+                p7_reader_thread.join(timeout=3.0)
 
                 config_ok = any(
                     "config: action_speed=deliberate, custom_instructions=true" in ln
                     for ln in p7_lines
                 )
-                settle_gaps = _compute_deliberate_settle_gaps_ms(p7_lines)
-                settle_ok = bool(settle_gaps and max(settle_gaps) >= 350.0)
-                skydive_state.phase_7_action_speed_verified = bool(config_ok and settle_ok)
+                p7_settle_gaps = _compute_deliberate_settle_gaps_ms(p7_lines)
+                fast_settle_gaps = _compute_deliberate_settle_gaps_ms(
+                    collected_lines[:main_lines_end]
+                )
+                deliberate_ok = bool(p7_settle_gaps and max(p7_settle_gaps) >= 350.0)
+                fast_ok = (not fast_settle_gaps) or (min(fast_settle_gaps) < 250.0)
+                skydive_state.phase_7_action_speed_verified = bool(
+                    config_ok and deliberate_ok and fast_ok
+                )
 
                 p7_bridge_snap = bridge_server.get_skydive_bridge_state()
                 p7_typed = p7_bridge_snap["typed_texts"][p7_typed_start:]
