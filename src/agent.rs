@@ -312,6 +312,10 @@ pub fn build_planner_request(
          Instruction: {instruction}\n\
          Screen frame: {}x{} (sequence {}).\n\
          Previous steps: {history_json}\n\
+         Rules:\n\
+         1. Inspect the current screenshot FIRST: if the requested application window, website, or UI state is ALREADY open and visible on screen (or the instruction is already complete), respond immediately with action=\"done\".\n\
+         2. NEVER click a taskbar/dock application icon if that application's window is already open on screen, or if Previous steps already clicked that taskbar/dock icon, because clicking an open app's taskbar icon minimizes and hides its window.\n\
+         3. For \"type_text\", set \"text\" to ONLY the literal characters or URL to type (e.g. \"facebook.com\"), and use action=\"key_press\" with text=\"Enter\" on the next step when submitting.\n\
          Respond with a JSON object containing keys: thought, target_desc, action (one of {:?}), and optional text.",
         frame.width, frame.height, frame.sequence, SUPPORTED_ACTIONS
     );
@@ -966,6 +970,17 @@ fn is_click_action(action: &str) -> bool {
     )
 }
 
+/// Returns `true` when `action` requires `Grounder` screen coordinates (`click`, `double_click`,
+/// `right_click`, `middle_click`, `move`, `scroll`), and `false` for keyboard/timing actions
+/// (`type_text`, `key_press`, `wait`, `done`).
+pub fn is_pointer_action(action: &str) -> bool {
+    is_click_action(action)
+        || matches!(
+            action.trim().to_ascii_lowercase().as_str(),
+            "move" | "scroll"
+        )
+}
+
 /// Main desktop agent loop connecting `OsAdapter`, `Planner`, `Grounder`,
 /// Kill Switch cancellation, and optional local trajectory recording.
 pub struct DiveSession {
@@ -1159,82 +1174,9 @@ impl DiveSession {
                 ));
             }
 
-            let coarse = match self.grounder.ground(&plan, &frame, &cancel) {
-                Ok(coord) => coord,
-                Err(AgentError::Cancelled)
-                | Err(AgentError::Manager(ManagerError::Cancelled)) => {
-                    cancel.cancel();
-                    let _ = self.os.flush_pending_input();
-                    return Ok(self.finish_report(
-                        SessionStopReason::Cancelled,
-                        history,
-                        trajectory_path,
-                    ));
-                }
-                Err(err) => return Err(err),
-            };
-
-            if self.check_cancelled(&kill_switch, &cancel) {
-                return Ok(self.finish_report(
-                    SessionStopReason::Cancelled,
-                    history,
-                    trajectory_path,
-                ));
-            }
-
-            let coord = if let Some((refiner, crop_size, max_delta)) = &self.vjepa_refiner
-                && is_click_action(&plan.action)
-                && frame.width > 0
-                && frame.height > 0
-            {
-                let t0 = Instant::now();
-                let crop = compute_crop_window(coarse, frame.width, frame.height, *crop_size);
-                let cropped_frame = crop_captured_frame(&frame, crop);
-                match refiner.ground(&plan, &cropped_frame, &cancel) {
-                    Ok(fine_local) => {
-                        let jepa_global =
-                            reproject_crop_coord(fine_local, crop, frame.width, frame.height);
-                        let du = (jepa_global.u as i32 - coarse.u as i32) / 4;
-                        let dv = (jepa_global.v as i32 - coarse.v as i32) / 4;
-                        let cap = *max_delta as i32;
-                        let u = (coarse.u as i32 + du.clamp(-cap, cap)).clamp(0, 1000) as u16;
-                        let v = (coarse.v as i32 + dv.clamp(-cap, cap)).clamp(0, 1000) as u16;
-                        let refined = NormalizedCoord::clamped(u, v);
-                        if self.debug {
-                            eprintln!(
-                                "[DEBUG] [step {step}] vjepa2 decision head ({:.2}ms): coarse=({}, {}) -> jepa_crop=({}, {}) -> refined=({}, {})",
-                                t0.elapsed().as_secs_f64() * 1000.0,
-                                coarse.u,
-                                coarse.v,
-                                jepa_global.u,
-                                jepa_global.v,
-                                refined.u,
-                                refined.v
-                            );
-                        }
-                        refined
-                    }
-                    Err(AgentError::Cancelled)
-                    | Err(AgentError::Manager(ManagerError::Cancelled)) => {
-                        cancel.cancel();
-                        let _ = self.os.flush_pending_input();
-                        return Ok(self.finish_report(
-                            SessionStopReason::Cancelled,
-                            history,
-                            trajectory_path,
-                        ));
-                    }
-                    Err(_) => coarse,
-                }
-            } else if let Some(crop_size) = self.two_pass_crop_size
-                && is_click_action(&plan.action)
-                && frame.width > 0
-                && frame.height > 0
-            {
-                let crop = compute_crop_window(coarse, frame.width, frame.height, crop_size);
-                let cropped_frame = crop_captured_frame(&frame, crop);
-                let fine = match self.grounder.ground(&plan, &cropped_frame, &cancel) {
-                    Ok(fine) => fine,
+            let coord = if is_pointer_action(&plan.action) {
+                let coarse = match self.grounder.ground(&plan, &frame, &cancel) {
+                    Ok(coord) => coord,
                     Err(AgentError::Cancelled)
                     | Err(AgentError::Manager(ManagerError::Cancelled)) => {
                         cancel.cancel();
@@ -1256,17 +1198,101 @@ impl DiveSession {
                     ));
                 }
 
-                reproject_crop_coord(fine, crop, frame.width, frame.height)
-            } else {
-                coarse
-            };
+                let resolved = if let Some((refiner, crop_size, max_delta)) = &self.vjepa_refiner
+                    && is_click_action(&plan.action)
+                    && frame.width > 0
+                    && frame.height > 0
+                {
+                    let t0 = Instant::now();
+                    let crop = compute_crop_window(coarse, frame.width, frame.height, *crop_size);
+                    let cropped_frame = crop_captured_frame(&frame, crop);
+                    match refiner.ground(&plan, &cropped_frame, &cancel) {
+                        Ok(fine_local) => {
+                            let jepa_global =
+                                reproject_crop_coord(fine_local, crop, frame.width, frame.height);
+                            let du = (jepa_global.u as i32 - coarse.u as i32) / 4;
+                            let dv = (jepa_global.v as i32 - coarse.v as i32) / 4;
+                            let cap = *max_delta as i32;
+                            let u = (coarse.u as i32 + du.clamp(-cap, cap)).clamp(0, 1000) as u16;
+                            let v = (coarse.v as i32 + dv.clamp(-cap, cap)).clamp(0, 1000) as u16;
+                            let refined = NormalizedCoord::clamped(u, v);
+                            if self.debug {
+                                eprintln!(
+                                    "[DEBUG] [step {step}] vjepa2 decision head ({:.2}ms): coarse=({}, {}) -> jepa_crop=({}, {}) -> refined=({}, {})",
+                                    t0.elapsed().as_secs_f64() * 1000.0,
+                                    coarse.u,
+                                    coarse.v,
+                                    jepa_global.u,
+                                    jepa_global.v,
+                                    refined.u,
+                                    refined.v
+                                );
+                            }
+                            refined
+                        }
+                        Err(AgentError::Cancelled)
+                        | Err(AgentError::Manager(ManagerError::Cancelled)) => {
+                            cancel.cancel();
+                            let _ = self.os.flush_pending_input();
+                            return Ok(self.finish_report(
+                                SessionStopReason::Cancelled,
+                                history,
+                                trajectory_path,
+                            ));
+                        }
+                        Err(_) => coarse,
+                    }
+                } else if let Some(crop_size) = self.two_pass_crop_size
+                    && is_click_action(&plan.action)
+                    && frame.width > 0
+                    && frame.height > 0
+                {
+                    let crop = compute_crop_window(coarse, frame.width, frame.height, crop_size);
+                    let cropped_frame = crop_captured_frame(&frame, crop);
+                    let fine = match self.grounder.ground(&plan, &cropped_frame, &cancel) {
+                        Ok(fine) => fine,
+                        Err(AgentError::Cancelled)
+                        | Err(AgentError::Manager(ManagerError::Cancelled)) => {
+                            cancel.cancel();
+                            let _ = self.os.flush_pending_input();
+                            return Ok(self.finish_report(
+                                SessionStopReason::Cancelled,
+                                history,
+                                trajectory_path,
+                            ));
+                        }
+                        Err(err) => return Err(err),
+                    };
 
-            if self.debug {
-                eprintln!(
-                    "[DEBUG] [step {step}] grounder result: ({}, {}) | frame_diff={frame_diff:.4} | stuck_count={consecutive_stuck_steps}",
-                    coord.u, coord.v
-                );
-            }
+                    if self.check_cancelled(&kill_switch, &cancel) {
+                        return Ok(self.finish_report(
+                            SessionStopReason::Cancelled,
+                            history,
+                            trajectory_path,
+                        ));
+                    }
+
+                    reproject_crop_coord(fine, crop, frame.width, frame.height)
+                } else {
+                    coarse
+                };
+
+                if self.debug {
+                    eprintln!(
+                        "[DEBUG] [step {step}] grounder result: ({}, {}) | frame_diff={frame_diff:.4} | stuck_count={consecutive_stuck_steps}",
+                        resolved.u, resolved.v
+                    );
+                }
+                resolved
+            } else {
+                if self.debug {
+                    eprintln!(
+                        "[DEBUG] [step {step}] skipping grounder for non-pointer action {:?} | frame_diff={frame_diff:.4} | stuck_count={consecutive_stuck_steps}",
+                        plan.action
+                    );
+                }
+                NormalizedCoord::clamped(500, 500)
+            };
 
             let schema = ActionSchema {
                 thought: plan.thought,
@@ -1607,5 +1633,154 @@ mod tests {
             }
             other => panic!("expected Click, got {other:?}"),
         }
+    }
+
+    struct CountingGrounder {
+        calls: std::sync::atomic::AtomicUsize,
+        coord: NormalizedCoord,
+    }
+
+    impl Grounder for CountingGrounder {
+        fn ground(
+            &self,
+            _plan: &PlanStep,
+            _frame: &CapturedFrame,
+            _cancel: &CancelFlag,
+        ) -> AgentResult<NormalizedCoord> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.coord)
+        }
+    }
+
+    struct SequencePlanner {
+        steps: Vec<PlanStep>,
+        idx: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Planner for SequencePlanner {
+        fn plan(
+            &self,
+            _instruction: &str,
+            _frame: &CapturedFrame,
+            _history: &[ActionSchema],
+            _cancel: &CancelFlag,
+        ) -> AgentResult<PlanStep> {
+            let i = self.idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.steps.get(i).cloned().unwrap_or(PlanStep {
+                thought: "done".into(),
+                target_desc: "none".into(),
+                action: "done".into(),
+                text: None,
+            }))
+        }
+    }
+
+    #[test]
+    fn test_planner_prompt_guards_already_open_and_dock_minimize_toggle() {
+        let frame = CapturedFrame {
+            width: 3840,
+            height: 2160,
+            rgba: vec![0u8; 3840 * 2160 * 4],
+            region: RegionRect {
+                x: 0.0,
+                y: 0.0,
+                width: 3840.0,
+                height: 2160.0,
+                scale: 1.0,
+            },
+            sequence: 1,
+        };
+        let req = build_planner_request("Open Google Chrome.", &frame, &[], false).unwrap();
+        let lower = req.prompt.to_ascii_lowercase();
+        assert!(
+            lower.contains("already open") && lower.contains("action=\"done\""),
+            "planner prompt must instruct returning done when requested app/page is already open: {}",
+            req.prompt
+        );
+        assert!(
+            lower.contains("minimize"),
+            "planner prompt must warn that clicking an open app's taskbar/dock icon minimizes it: {}",
+            req.prompt
+        );
+    }
+
+    #[test]
+    fn test_non_pointer_actions_skip_grounder_inference() {
+        let frame = CapturedFrame {
+            width: 1920,
+            height: 1080,
+            rgba: vec![16u8; 1920 * 1080 * 4],
+            region: RegionRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+                scale: 1.0,
+            },
+            sequence: 1,
+        };
+        let os = Arc::new(DummyOs {
+            frame,
+            actions: Mutex::new(Vec::new()),
+            kill: KillSwitchFlag::new(),
+        });
+        let planner = Arc::new(SequencePlanner {
+            steps: vec![
+                PlanStep {
+                    thought: "Focus address bar".into(),
+                    target_desc: "Address bar".into(),
+                    action: "click".into(),
+                    text: None,
+                },
+                PlanStep {
+                    thought: "Type URL".into(),
+                    target_desc: "Address bar".into(),
+                    action: "type_text".into(),
+                    text: Some("facebook.com".into()),
+                },
+                PlanStep {
+                    thought: "Submit URL".into(),
+                    target_desc: "Address bar".into(),
+                    action: "key_press".into(),
+                    text: Some("Enter".into()),
+                },
+                PlanStep {
+                    thought: "Brief wait".into(),
+                    target_desc: "page".into(),
+                    action: "wait".into(),
+                    text: None,
+                },
+                PlanStep {
+                    thought: "Loaded".into(),
+                    target_desc: "Facebook".into(),
+                    action: "done".into(),
+                    text: None,
+                },
+            ],
+            idx: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let grounder = Arc::new(CountingGrounder {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            coord: NormalizedCoord::clamped(297, 91),
+        });
+
+        let session = DiveSession::new(
+            os.clone(),
+            planner,
+            grounder.clone(),
+            DiveSessionConfig {
+                max_steps: 8,
+                record_dir: None,
+            },
+        )
+        .with_max_stuck_steps(0);
+        let report = session.run_instruction("Open facebook.com").unwrap();
+        assert_eq!(report.stop_reason, SessionStopReason::Completed);
+        assert_eq!(report.steps_executed, 4);
+        assert_eq!(
+            grounder.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "grounder must only be invoked for pointer actions (click), skipping type_text/key_press/wait"
+        );
     }
 }

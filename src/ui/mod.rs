@@ -129,6 +129,9 @@ impl IslandSharedState {
     }
 
     /// Submit a non-empty command string to the attached interactive worker channel.
+    /// If an instruction is currently executing (`is_busy() == true`), cancels the active
+    /// session's [`CancelFlag`] immediately so voice/text barge-in preempts the running turn
+    /// without tripping the permanent OS kill switch.
     /// Returns `true` if the command was delivered cleanly.
     pub fn submit_command(&self, cmd: String) -> bool {
         let trimmed = cmd.trim();
@@ -137,7 +140,12 @@ impl IslandSharedState {
         }
         if let Ok(guard) = self.command_tx.lock() {
             if let Some(tx) = guard.as_ref() {
-                return tx.send(trimmed.to_string()).is_ok();
+                if tx.send(trimmed.to_string()).is_ok() {
+                    if self.is_busy() {
+                        self.cancel_flag().cancel();
+                    }
+                    return true;
+                }
             }
         }
         false

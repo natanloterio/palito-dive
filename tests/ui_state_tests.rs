@@ -206,3 +206,32 @@ fn island_download_progress_clamps_percent_and_clears_cleanly() {
     state.clear_download_progress();
     assert_eq!(state.snapshot().download, None);
 }
+
+#[test]
+fn island_submit_command_while_busy_cancels_active_session_for_barge_in() {
+    let cancel = CancelFlag::new();
+    let os_kill_switch = KillSwitchFlag::new();
+    let state = IslandSharedState::new(cancel.clone()).with_kill_switch(os_kill_switch.clone());
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    state.attach_command_sender(tx);
+
+    // While idle, submitting a command must NOT cancel the flag.
+    assert!(state.submit_command("Open Google Chrome.".to_string()));
+    assert!(!cancel.is_cancelled());
+    assert_eq!(rx.recv().unwrap(), "Open Google Chrome.");
+
+    // While busy executing an instruction, a new voice/text command (barge-in)
+    // must immediately cancel the active instruction's CancelFlag without tripping the permanent OS kill switch.
+    state.set_busy(true);
+    assert!(state.submit_command("Go to facebook.com.".to_string()));
+    assert!(
+        cancel.is_cancelled(),
+        "barge-in command while busy must cancel active session CancelFlag immediately"
+    );
+    assert!(
+        !os_kill_switch.is_cancelled(),
+        "barge-in must not trip permanent OS kill switch"
+    );
+    assert_eq!(rx.recv().unwrap(), "Go to facebook.com.");
+}
