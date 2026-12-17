@@ -220,28 +220,48 @@ class TestHeadless4kCdpBridge(unittest.TestCase):
                         self.assertIsNotNone(syntax_top)
                         self.assertGreaterEqual(syntax_top, 3600)
 
-                        # 5. Send scroll (dy: 500) -> assert window.scrollY > 0
-                        resp = client.request(
-                            {
-                                "op": "inject",
-                                "action": {
-                                    "kind": "scroll",
-                                    "x": 1920,
-                                    "y": 1080,
-                                    "dx": 0,
-                                    "dy": 500,
-                                },
-                            }
-                        )
+                        # 5. Send scroll (dy: -120.0, matching src/agent.rs) -> assert window.scrollY > 0
+                        #    and verify #Syntax (>= 3600px) still requires >= 3 scroll actions.
+                        scroll_payload = {
+                            "op": "inject",
+                            "action": {
+                                "kind": "scroll",
+                                "x": 1920,
+                                "y": 1080,
+                                "dx": 0.0,
+                                "dy": -120.0,
+                            },
+                        }
+                        resp = client.request(scroll_payload)
                         self.assertTrue(resp.get("ok"), resp)
                         deadline = time.monotonic() + 5.0
-                        scroll_y = 0
+                        scroll_y1 = 0
                         while time.monotonic() < deadline:
-                            scroll_y = chrome.cdp.eval_js("window.scrollY") or 0
-                            if scroll_y > 0:
+                            scroll_y1 = chrome.cdp.eval_js("window.scrollY") or 0
+                            if scroll_y1 > 0:
                                 break
                             time.sleep(0.05)
-                        self.assertGreater(scroll_y, 0, f"Expected scrollY > 0, got {scroll_y}")
+                        self.assertGreater(scroll_y1, 0, f"Expected scrollY > 0, got {scroll_y1}")
+
+                        resp = client.request(scroll_payload)
+                        self.assertTrue(resp.get("ok"), resp)
+                        deadline = time.monotonic() + 5.0
+                        scroll_y2 = scroll_y1
+                        while time.monotonic() < deadline:
+                            scroll_y2 = chrome.cdp.eval_js("window.scrollY") or 0
+                            if scroll_y2 > scroll_y1:
+                                break
+                            time.sleep(0.05)
+                        self.assertGreater(
+                            scroll_y2,
+                            scroll_y1,
+                            f"Expected second scroll to advance scrollY ({scroll_y2} <= {scroll_y1})",
+                        )
+                        self.assertGreater(
+                            syntax_top,
+                            scroll_y2 + run_live_eval.VIEWPORT_HEIGHT,
+                            f"Expected #Syntax ({syntax_top}px) to require >= 3 scrolls (after 2 scrolls: scrollY={scroll_y2})",
+                        )
 
                         # 6. Test repeated pixel click detection (< 24 px without DOM progress)
                         for _ in range(2):
@@ -374,6 +394,59 @@ class TestHeadless4kCdpBridge(unittest.TestCase):
             self.assertTrue(dom.phase_a_visited_wiki_home, dom)
             self.assertTrue(dom.phase_a_submitted_search, dom)
             self.assertTrue(dom.phase_a_reached_rust_article, dom)
+
+    def test_drain_line_queue_and_phase_b2_wait_when_b1_completes_normally(self) -> None:
+        q: queue.Queue[str] = queue.Queue()
+        q.put("stale post-phase-a starting instruction: 'echo'")
+        q.put("stale line")
+        run_live_eval._drain_line_queue(q)
+        self.assertTrue(q.empty())
+
+        # Simulate B1 completing with Completed before B2 starts and finishes.
+        q.put("[2026-12-17 14:00:14.000] palito-dive finished: Completed (3 steps executed in 1200.0ms)")
+        q.put("[2026-12-17 14:00:14.200] [palito-dive] starting instruction: 'Open a new tab.'")
+        q.put("[2026-12-17 14:00:15.100] palito-dive finished: Completed (1 steps executed in 900.0ms)")
+
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        finished = run_live_eval._wait_for_phase_b2_finish(
+            q,
+            b1_started="starting instruction: 'Scroll down to the syntax section.'",
+            timeout=2.0,
+            proc=fake_proc,
+        )
+        self.assertIsNotNone(finished)
+        self.assertIn("1 steps executed", finished or "")
+
+    def test_control_t_key_combo_latches_opened_new_tab(self) -> None:
+        class _StubNewTabCdp:
+            def __init__(self) -> None:
+                self.combos: list[list[str]] = []
+
+            def key_combo(self, keys: list[str]) -> None:
+                self.combos.append(keys)
+
+            def read_page_snapshot(self) -> dict:
+                return {
+                    "url": "http://127.0.0.1/wiki/Rust_(programming_language)",
+                    "title": "Rust",
+                    "activeId": "",
+                    "activeTag": "BODY",
+                    "scrollY": 0,
+                    "evalState": {},
+                }
+
+        stub = _StubNewTabCdp()
+        with run_live_eval.EvalBridgeTcpServer(
+            cdp=stub,  # type: ignore[arg-type]
+            wiki_server=None,
+        ) as bridge:
+            resp = bridge.handle_request(
+                {"op": "inject", "action": {"kind": "key_combo", "keys": ["Control", "t"]}}
+            )
+            self.assertTrue(resp.get("ok"), resp)
+            self.assertEqual(stub.combos, [["Control", "t"]])
+            self.assertTrue(bridge.get_dom_state().phase_b_opened_new_tab)
 
 
 if __name__ == "__main__":

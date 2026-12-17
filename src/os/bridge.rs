@@ -157,12 +157,17 @@ fn to_wire_action(action: &UiAction, region: RegionRect) -> BridgeWireAction {
     }
 }
 
-fn parse_u32_field(resp: &Value, field: &str) -> Result<u32, String> {
+fn parse_nonzero_u32_field(resp: &Value, field: &str) -> Result<u32, String> {
     let raw = resp
         .get(field)
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("bridge response missing integer field '{field}'"))?;
-    u32::try_from(raw).map_err(|_| format!("bridge response field '{field}' exceeds u32: {raw}"))
+    let val = u32::try_from(raw)
+        .map_err(|_| format!("bridge response field '{field}' exceeds u32: {raw}"))?;
+    if val == 0 {
+        return Err(format!("bridge response field '{field}' must be > 0, got 0"));
+    }
+    Ok(val)
 }
 
 fn parse_f64_field(resp: &Value, field: &str) -> Result<f64, String> {
@@ -211,8 +216,8 @@ impl BridgeOsAdapter {
         let resp = conn
             .send_request(&json!({ "op": "hello" }))
             .map_err(OsError::Unavailable)?;
-        let width = parse_u32_field(&resp, "width").map_err(OsError::Unavailable)?;
-        let height = parse_u32_field(&resp, "height").map_err(OsError::Unavailable)?;
+        let width = parse_nonzero_u32_field(&resp, "width").map_err(OsError::Unavailable)?;
+        let height = parse_nonzero_u32_field(&resp, "height").map_err(OsError::Unavailable)?;
         let scale = parse_f64_field(&resp, "scale").map_err(OsError::Unavailable)?;
         conn.region = RegionRect::from_physical(0.0, 0.0, width, height, scale);
 
@@ -237,8 +242,8 @@ impl OsAdapter for BridgeOsAdapter {
             .send_request(&json!({ "op": "capture" }))
             .map_err(OsError::CaptureFailed)?;
 
-        let width = parse_u32_field(&resp, "width").map_err(OsError::CaptureFailed)?;
-        let height = parse_u32_field(&resp, "height").map_err(OsError::CaptureFailed)?;
+        let width = parse_nonzero_u32_field(&resp, "width").map_err(OsError::CaptureFailed)?;
+        let height = parse_nonzero_u32_field(&resp, "height").map_err(OsError::CaptureFailed)?;
         let scale = parse_f64_field(&resp, "scale").map_err(OsError::CaptureFailed)?;
         let sequence = resp
             .get("sequence")

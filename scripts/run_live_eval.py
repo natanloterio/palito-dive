@@ -49,6 +49,10 @@ VIEWPORT_HEIGHT = 2160
 VIEWPORT_SCALE = 1.0
 CHROME_BAR_HEIGHT = 88
 REPEATED_CLICK_RADIUS_PX = 24.0
+# palito-dive emits negative dy (e.g. -120.0) to scroll down; Chrome CDP mouseWheel
+# expects positive deltaY to scroll down. Scale by 3x (~360px per -120.0 scroll step)
+# so #Syntax (>= 3600px) still requires >= 4 scroll actions on a 4K viewport.
+SCROLL_WHEEL_SCALE = 3.0
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -1192,6 +1196,13 @@ class CdpClient:
         self.mouse_up(x, y, button=button, click_count=2)
 
     def mouse_scroll(self, x: float, y: float, dx: float, dy: float) -> None:
+        """Dispatch a CDP mouseWheel event, converting palito-dive scroll sign to CDP deltaY.
+
+        `src/agent.rs` emits negative `dy` (e.g., `-120.0`) to scroll down and positive
+        `dy` to scroll up, whereas Chrome CDP `mouseWheel` expects positive `deltaY` to
+        scroll down. Negating and scaling by `SCROLL_WHEEL_SCALE` (3.0) scrolls ~360 px
+        per `-120.0` step on a 4K viewport.
+        """
         self.send_command(
             "Input.dispatchMouseEvent",
             {
@@ -1199,7 +1210,7 @@ class CdpClient:
                 "x": float(x),
                 "y": float(y),
                 "deltaX": float(dx),
-                "deltaY": float(dy),
+                "deltaY": -float(dy) * SCROLL_WHEEL_SCALE,
             },
         )
 
@@ -1483,12 +1494,14 @@ class HeadlessChromeSession:
                 if has_bar:
                     break
                 time.sleep(0.05)
-        except Exception:
+        except BaseException as exc:
             self.close()
-            raise RuntimeError(
-                "Failed to initialize headless Chrome CDP session. "
-                f"Stderr tail: {stderr_lines[-10:]}"
-            ) from None
+            if isinstance(exc, Exception):
+                raise RuntimeError(
+                    "Failed to initialize headless Chrome CDP session. "
+                    f"Stderr tail: {stderr_lines[-10:]}"
+                ) from exc
+            raise
 
     def close(self) -> None:
         if self._cdp is not None:
@@ -1828,7 +1841,7 @@ class EvalBridgeTcpServer:
             if not isinstance(keys, list):
                 raise ValueError("key_combo 'keys' must be a list")
             lower_keys = [str(k).strip().lower() for k in keys]
-            if "ctrl" in lower_keys and "t" in lower_keys:
+            if ("ctrl" in lower_keys or "control" in lower_keys) and "t" in lower_keys:
                 with self._state_lock:
                     self._latched_opened_new_tab = True
             self.cdp.key_combo([str(k) for k in keys])
@@ -1951,6 +1964,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _drain_line_queue(line_queue: "queue.Queue[str]") -> None:
+    """Discard any buffered log lines so subsequent waits only match fresh output."""
+    while True:
+        try:
+            line_queue.get_nowait()
+        except queue.Empty:
+            return
+
+
 def _wait_for_log_substring(
     line_queue: "queue.Queue[str]",
     substring: str,
@@ -1967,6 +1989,36 @@ def _wait_for_log_substring(
         except queue.Empty:
             continue
         if substring in line:
+            return line
+    return None
+
+
+def _wait_for_phase_b2_finish(
+    line_queue: "queue.Queue[str]",
+    b1_started: str | None,
+    timeout: float,
+    proc: subprocess.Popen[str],
+) -> str | None:
+    """Wait for Phase B2's `palito-dive finished:` line.
+
+    When Phase B1 started (`b1_started is not None`), Phase B1 may emit either
+    `Cancelled` or `Completed` before Phase B2 starts and completes. Requiring
+    Phase B2's `starting instruction:` line before accepting `palito-dive finished:`
+    guarantees we wait for Phase B2 even when Phase B1 completed normally.
+    """
+    b2_started = b1_started is None
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and line_queue.empty():
+            return None
+        remaining = min(0.25, max(0.05, deadline - time.monotonic()))
+        try:
+            line = line_queue.get(timeout=remaining)
+        except queue.Empty:
+            continue
+        if "starting instruction:" in line:
+            b2_started = True
+        elif "palito-dive finished:" in line and b2_started:
             return line
     return None
 
@@ -2091,6 +2143,7 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 audio.verify_or_isolate_pid(proc.pid)
 
                 # 2. Phase A: Wikipedia -> search Rust programming language
+                _drain_line_queue(line_queue)
                 playback_windows.append(audio.play_wav(wav_phase_a))
                 _wait_for_log_substring(
                     line_queue,
@@ -2108,6 +2161,7 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 time.sleep(1.8)
 
                 # 3. Phase B1: Scroll down to the syntax section -> preempt mid-step with Phase B2
+                _drain_line_queue(line_queue)
                 playback_windows.append(audio.play_wav(wav_phase_b1))
                 b1_started = _wait_for_log_substring(
                     line_queue,
@@ -2115,25 +2169,15 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                     timeout=30.0,
                     proc=proc,
                 )
-                if b1_started is not None:
-                    playback_windows.append(audio.play_wav(wav_phase_b2))
-                else:
-                    playback_windows.append(audio.play_wav(wav_phase_b2))
+                playback_windows.append(audio.play_wav(wav_phase_b2))
 
-                # Wait for Phase B2 completion (skipping B1's Cancelled finish line if present)
-                finished_line = _wait_for_log_substring(
+                # Wait for Phase B2 completion (even if B1 finished with Completed or Cancelled)
+                _wait_for_phase_b2_finish(
                     line_queue,
-                    "palito-dive finished:",
+                    b1_started=b1_started,
                     timeout=args.phase_timeout,
                     proc=proc,
                 )
-                if finished_line is not None and "Cancelled" in finished_line:
-                    _wait_for_log_substring(
-                        line_queue,
-                        "palito-dive finished:",
-                        timeout=args.phase_timeout,
-                        proc=proc,
-                    )
 
                 _wait_for_log_substring(
                     line_queue,

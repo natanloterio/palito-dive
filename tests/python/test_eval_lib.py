@@ -306,6 +306,76 @@ Source Output #87
             with self.assertRaises(RuntimeError):
                 audio.verify_or_isolate_pid(2222)
 
+    def test_phase_a_step_bonus_requires_phase_a_completed(self) -> None:
+        log_lines = [
+            "[2026-12-17 14:15:00.500] [palito-dive] mic noise floor calibrated: ambient_rms=0.0002, vad_threshold=0.0150",
+            "[2026-12-17 14:15:01.000] [palito-dive] VAD: speech started",
+            "[2026-12-17 14:15:03.000] [palito-dive] VAD: speech ended (2.00s, 32000 samples)",
+            "[2026-12-17 14:15:03.200] [palito-dive] voice transcript (200.0ms): 'Go to Wikipedia and search for Rust.'",
+            "[2026-12-17 14:15:03.210] [palito-dive] starting instruction: 'Go to Wikipedia and search for Rust.'",
+            "[2026-12-17 14:15:05.000] [DEBUG] session stopped: MaxSteps after 4 steps (1790.00ms)",
+            "[2026-12-17 14:15:05.001] palito-dive finished: MaxSteps (4 steps executed in 1791.0ms)",
+        ]
+        summary = eval_lib.parse_dive_logs(log_lines)
+        dom = eval_lib.DomEvaluationState(
+            phase_a_visited_wiki_home=True,
+            phase_a_submitted_search=True,
+            phase_a_reached_rust_article=False,
+            phase_b_opened_new_tab=False,
+            repeated_pixel_clicks=0,
+        )
+        t_base = eval_lib.parse_log_timestamp("2026-12-17 14:15:00.000")
+        scorecard = eval_lib.compute_scorecard(summary, dom, [(t_base + 0.8, t_base + 3.1)])
+        # 10 (home) + 10 (search) + 0 (not completed) + 0 (step_bonus gated on completion) = 20
+        self.assertEqual(scorecard["subscores"]["phase_a_milestones"], 20)
+
+    def test_detects_tts_echo_logged_during_tts_playback_and_handoff_stopped_tts(self) -> None:
+        log_lines = [
+            "[2026-12-17 14:20:00.500] [palito-dive] mic noise floor calibrated: ambient_rms=0.0002, vad_threshold=0.0150",
+            "[2026-12-17 14:20:01.000] [palito-dive] VAD: speech started",
+            "[2026-12-17 14:20:03.000] [palito-dive] VAD: speech ended (2.00s, 32000 samples)",
+            "[2026-12-17 14:20:03.200] [palito-dive] voice transcript (200.0ms): 'Go to Wikipedia and search for Rust.'",
+            "[2026-12-17 14:20:03.210] [palito-dive] starting instruction: 'Go to Wikipedia and search for Rust.'",
+            "[2026-12-17 14:20:05.000] [DEBUG] session stopped: Completed after 5 steps (1790.00ms)",
+            "[2026-12-17 14:20:05.001] palito-dive finished: Completed (5 steps executed in 1791.0ms)",
+            # Echo transcript logged 250ms BEFORE TTS finished (within its 600ms duration_ms)
+            "[2026-12-17 14:20:05.350] [palito-dive] voice transcript (120.0ms): 'Done.'",
+            '[2026-12-17 14:20:05.600] [palito-dive] TTS spoke "Done." (600.0ms, aborted=false)',
+            # Phase B1 + B2 barge-in where "Stopped." TTS is logged after B2's starting instruction
+            "[2026-12-17 14:20:10.000] [palito-dive] VAD: speech started",
+            "[2026-12-17 14:20:11.000] [palito-dive] VAD: speech ended (1.00s, 16000 samples)",
+            "[2026-12-17 14:20:11.200] [palito-dive] voice transcript (200.0ms): 'Scroll down to the syntax section.'",
+            "[2026-12-17 14:20:11.210] [palito-dive] starting instruction: 'Scroll down to the syntax section.'",
+            "[2026-12-17 14:20:12.000] [palito-dive] VAD: speech started",
+            "[2026-12-17 14:20:12.800] [palito-dive] VAD: speech ended (0.80s, 12800 samples)",
+            "[2026-12-17 14:20:13.000] [palito-dive] voice transcript (200.0ms): 'Open a new tab.'",
+            "[2026-12-17 14:20:13.100] [DEBUG] session stopped: Cancelled after 1 steps (1890.00ms)",
+            "[2026-12-17 14:20:13.101] palito-dive finished: Cancelled (1 steps executed in 1891.0ms)",
+            "[2026-12-17 14:20:13.105] [palito-dive] barge-in preempted previous task -> starting: 'Open a new tab.'",
+            "[2026-12-17 14:20:13.110] [palito-dive] starting instruction: 'Open a new tab.'",
+            '[2026-12-17 14:20:13.300] [palito-dive] TTS spoke "Stopped." (200.0ms, aborted=false)',
+            "[2026-12-17 14:20:14.000] [DEBUG] session stopped: Completed after 2 steps (890.00ms)",
+            "[2026-12-17 14:20:14.001] palito-dive finished: Completed (2 steps executed in 891.0ms)",
+        ]
+        summary = eval_lib.parse_dive_logs(log_lines)
+        dom = eval_lib.DomEvaluationState(
+            phase_a_visited_wiki_home=True,
+            phase_a_submitted_search=True,
+            phase_a_reached_rust_article=True,
+            phase_b_opened_new_tab=True,
+            repeated_pixel_clicks=0,
+        )
+        t_base = eval_lib.parse_log_timestamp("2026-12-17 14:20:00.000")
+        playback_windows = [
+            (t_base + 0.8, t_base + 3.1),
+            (t_base + 9.8, t_base + 11.1),
+            (t_base + 11.8, t_base + 12.9),
+        ]
+        scorecard = eval_lib.compute_scorecard(summary, dom, playback_windows)
+        self.assertEqual(scorecard["metrics"]["tts_echo_count"], 1)
+        # Barge-in: 8 (cancelled) + 0 ("Stopped." spoken during B1->B2 handoff) + 3 (100ms <= 500ms) = 11
+        self.assertEqual(scorecard["subscores"]["phase_b_barge_in"], 11)
+
 
 if __name__ == "__main__":
     unittest.main()

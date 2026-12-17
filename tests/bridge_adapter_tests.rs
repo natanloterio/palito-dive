@@ -306,3 +306,67 @@ fn cli_eval_bridge_no_gui_exits_cleanly_on_stdin_eof() {
 
     let _ = server.join();
 }
+
+#[test]
+fn bridge_rejects_zero_dimensions_in_hello_and_capture() {
+    // 1. hello returning width == 0 must fail connect() with OsError::Unavailable.
+    let (addr_bad_hello, server_bad_hello) = spawn_mock_bridge(move |req| match req["op"].as_str() {
+        Some("hello") => json!({
+            "ok": true,
+            "width": 0,
+            "height": 2160,
+            "scale": 1.0
+        }),
+        other => panic!("unexpected op after invalid hello: {other:?}"),
+    });
+
+    let err = match BridgeOsAdapter::connect(&addr_bad_hello) {
+        Ok(_) => panic!("hello with width=0 must fail"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, OsError::Unavailable(ref msg) if msg.contains("width")),
+        "expected Unavailable mentioning 'width', got {err:?}"
+    );
+    let _ = server_bad_hello.join();
+
+    // 2. capture returning height == 0 must fail capture_frame() with OsError::CaptureFailed
+    //    even if rgba_path exists as a 0-byte file.
+    let rgba_path = std::env::temp_dir().join(format!(
+        "palito_eval_test_zero_dim_{}.rgba",
+        std::process::id()
+    ));
+    std::fs::write(&rgba_path, []).expect("write empty rgba file");
+    let rgba_path_str = rgba_path.to_string_lossy().into_owned();
+
+    let (addr_bad_cap, server_bad_cap) = spawn_mock_bridge(move |req| match req["op"].as_str() {
+        Some("hello") => json!({
+            "ok": true,
+            "width": 3840,
+            "height": 2160,
+            "scale": 1.0
+        }),
+        Some("capture") => json!({
+            "ok": true,
+            "width": 4,
+            "height": 0,
+            "scale": 1.0,
+            "sequence": 0,
+            "rgba_path": rgba_path_str
+        }),
+        other => panic!("unexpected op: {other:?}"),
+    });
+
+    let adapter = BridgeOsAdapter::connect(&addr_bad_cap).expect("connect to mock bridge");
+    let cap_err = adapter
+        .capture_frame()
+        .expect_err("capture with height=0 must fail");
+    assert!(
+        matches!(cap_err, OsError::CaptureFailed(ref msg) if msg.contains("height")),
+        "expected CaptureFailed mentioning 'height', got {cap_err:?}"
+    );
+
+    drop(adapter);
+    let _ = server_bad_cap.join();
+    let _ = std::fs::remove_file(&rgba_path);
+}

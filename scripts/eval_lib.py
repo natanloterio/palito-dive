@@ -319,7 +319,8 @@ def _detect_tts_echoes(
             continue
         for tts in tts_events:
             delta = tr.timestamp - tts.timestamp
-            if -0.05 <= delta <= window_sec:
+            lower_bound = -(tts.duration_ms / 1000.0 + 0.05)
+            if lower_bound <= delta <= window_sec:
                 echoes.append(tr)
                 break
     return echoes
@@ -349,7 +350,7 @@ def compute_scorecard(
     phase_b1_run: InstructionRun | None = None
     phase_b2_run: InstructionRun | None = None
 
-    for idx, run in enumerate(runs):
+    for run in runs:
         norm = normalize_text(run.instruction)
         if phase_a_run is None and ("wikipedia" in norm or "rust" in norm):
             phase_a_run = run
@@ -469,7 +470,7 @@ def compute_scorecard(
     if phase_a_completed:
         phase_a_milestones_score += 15
 
-    if phase_a_run is not None and phase_a_steps > 0:
+    if phase_a_completed and phase_a_steps > 0:
         if phase_a_steps <= 7:
             step_bonus = 5
         elif phase_a_steps <= 9:
@@ -500,11 +501,27 @@ def compute_scorecard(
         or len(log_summary.barge_in_events) > 0
     )
     stopped_tts_during_barge_in = False
-    if phase_b1_run is not None:
-        for tts_ev in phase_b1_run.tts_events:
-            if normalize_text(tts_ev.text) == "stopped":
-                stopped_tts_during_barge_in = True
-                break
+    handoff_start = phase_b1_run.start_ts if phase_b1_run is not None else None
+    handoff_end: float | None = None
+    if phase_b2_run is not None:
+        if phase_b2_run.finished_ts is not None:
+            handoff_end = phase_b2_run.finished_ts
+        elif phase_b2_run.start_ts is not None:
+            handoff_end = phase_b2_run.start_ts + 5.0
+    elif phase_b1_run is not None:
+        b1_end = phase_b1_run.finished_ts or phase_b1_run.session_stopped_ts
+        if b1_end is not None:
+            handoff_end = b1_end + 5.0
+
+    for tts_ev in log_summary.tts_events:
+        if normalize_text(tts_ev.text) != "stopped":
+            continue
+        if handoff_start is not None and tts_ev.timestamp < handoff_start:
+            continue
+        if handoff_end is not None and tts_ev.timestamp > handoff_end:
+            continue
+        stopped_tts_during_barge_in = True
+        break
 
     barge_in_preempt_ms: float | None = None
     if phase_b1_cancelled and phase_b1_run is not None and phase_b2_tr is not None:
