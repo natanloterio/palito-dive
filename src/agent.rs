@@ -2,17 +2,20 @@ use crate::os::{
     CapturedFrame, KillSwitchFlag, MouseButton, NORMALIZED_MAX, NormalizedCoord, OsAdapter,
     OsError, RegionRect, UiAction,
 };
+use palito::chat::Message;
 use palito::grammar::JsonSchema;
 use palito::manager::client::ImageInput;
 use palito::manager::{
-    CancelFlag, LlmRequest, ManagerError, ModelManager, Priority, RoleId, Target,
+    CancelFlag, LlmClient, LlmRequest, ManagerError, ModelManager, Priority, RoleId, Target,
 };
+use palito::sampling::Sampling;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
 
 /// Errors returned by the desktop agent loop, schema validator, or trajectory logger.
@@ -201,6 +204,7 @@ pub struct UnifiedSingleModelAgent {
     manager: Arc<ModelManager>,
     planner_target: Target,
     grounder_target: Target,
+    debug: bool,
 }
 
 impl UnifiedSingleModelAgent {
@@ -209,6 +213,7 @@ impl UnifiedSingleModelAgent {
             manager,
             planner_target: Target::Role(RoleId::from("planner")),
             grounder_target: Target::Role(RoleId::from("grounder")),
+            debug: false,
         }
     }
 
@@ -221,7 +226,13 @@ impl UnifiedSingleModelAgent {
             manager,
             planner_target,
             grounder_target,
+            debug: false,
         }
+    }
+
+    pub fn with_debug(mut self, debug: bool) -> Self {
+        self.debug = debug;
+        self
     }
 
     pub fn manager(&self) -> &Arc<ModelManager> {
@@ -274,17 +285,107 @@ fn coord_json_schema() -> JsonSchema {
     .expect("GroundedPoint JSON schema must be valid")
 }
 
-/// Default maximum width (`1280`, 720p) for VLM image inputs.
-pub const DEFAULT_VLM_MAX_WIDTH: u32 = 1280;
+/// Default maximum width (`1344 = 48 * 28`, 16:9 aligned to Qwen2.5-VL's 28px merge grid) for VLM image inputs.
+pub const DEFAULT_VLM_MAX_WIDTH: u32 = 1344;
 
-/// Default maximum height (`720`, 720p) for VLM image inputs.
-pub const DEFAULT_VLM_MAX_HEIGHT: u32 = 720;
+/// Default maximum height (`756 = 27 * 28`, 16:9 aligned to Qwen2.5-VL's 28px merge grid) for VLM image inputs.
+pub const DEFAULT_VLM_MAX_HEIGHT: u32 = 756;
+
+/// Round `(width, height)` to the nearest multiple of `28` (minimum `28`), matching
+/// Qwen2.5-VL / UI-TARS `smart_resize` (`factor = 28`) so pixel-space coordinate scaling
+/// has zero drift even on non-28-aligned crops (e.g. `512x512 -> 504x504`, `1344x756 -> 1344x756`).
+pub fn align_dims_to_qwen_vl_grid(width: u32, height: u32) -> (u32, u32) {
+    let align = |v: u32| (v.saturating_add(14) / 28).max(1) * 28;
+    (align(width), align(height))
+}
+
+/// Build the deterministic (`temperature = 0.0`) planner [`LlmRequest`] for a frame and action history.
+pub fn build_planner_request(
+    instruction: &str,
+    frame: &CapturedFrame,
+    history: &[ActionSchema],
+    vision_capable: bool,
+) -> AgentResult<LlmRequest> {
+    let history_json = serde_json::to_string(history)?;
+    let prompt = format!(
+        "You are a desktop automation planner.\n\
+         Instruction: {instruction}\n\
+         Screen frame: {}x{} (sequence {}).\n\
+         Previous steps: {history_json}\n\
+         Respond with a JSON object containing keys: thought, target_desc, action (one of {:?}), and optional text.",
+        frame.width, frame.height, frame.sequence, SUPPORTED_ACTIONS
+    );
+
+    let (request, _) = maybe_attach_frame_image(
+        LlmRequest::from_prompt(prompt)
+            .with_priority(Priority::Interactive)
+            .with_sampling(Sampling::GREEDY)
+            .with_json_schema(plan_step_json_schema()),
+        vision_capable,
+        frame,
+    );
+    Ok(request)
+}
+
+/// Build the deterministic (`temperature = 0.0`) grounder [`LlmRequest`] and optional
+/// Qwen2.5-VL `smart_resize`-aligned pixel dimensions (`Some((w, h))` for UI-TARS pixel-space scaling).
+pub fn build_grounder_request(
+    plan: &PlanStep,
+    frame: &CapturedFrame,
+    is_uitars: bool,
+    vision_capable: bool,
+) -> (LlmRequest, Option<(u32, u32)>) {
+    let (prompt, use_json_schema) = if is_uitars {
+        (
+            format!(
+                "You are a GUI agent. You are given a task and your action history, with screenshots. You need to perform the next action to complete the task.\n\n\
+                 ## Output Format\n\
+                 Thought: ...\n\
+                 Action: ...\n\n\
+                 ## Action Space\n\
+                 click(start_box='(x1,y1)')\n\n\
+                 ## User Instruction\n\
+                 {}",
+                plan.target_desc
+            ),
+            false,
+        )
+    } else {
+        (
+            format!(
+                "You are a desktop UI grounder.\n\
+                 Locate the target element on a {}x{} screen using normalized 0..=1000 coordinates.\n\
+                 Thought: {}\n\
+                 Action: {}\n\
+                 Target description: {}\n\
+                 Respond with JSON {{\"x\": <0..1000>, \"y\": <0..1000>}}.",
+                frame.width, frame.height, plan.thought, plan.action, plan.target_desc
+            ),
+            true,
+        )
+    };
+
+    let mut req = LlmRequest::from_prompt(prompt)
+        .with_priority(Priority::Interactive)
+        .with_sampling(Sampling::GREEDY)
+        .with_max_tokens(256);
+    if use_json_schema {
+        req = req.with_json_schema(coord_json_schema());
+    }
+    let (request, attached_dims) = maybe_attach_frame_image(req, vision_capable, frame);
+    let pixel_dims = if is_uitars {
+        attached_dims.map(|(w, h)| align_dims_to_qwen_vl_grid(w, h))
+    } else {
+        None
+    };
+    (request, pixel_dims)
+}
 
 fn maybe_attach_frame_image(
     mut request: LlmRequest,
     vision_capable: bool,
     frame: &CapturedFrame,
-) -> LlmRequest {
+) -> (LlmRequest, Option<(u32, u32)>) {
     if vision_capable {
         let (width, height, data) =
             downscale_rgba_for_vlm(frame, DEFAULT_VLM_MAX_WIDTH, DEFAULT_VLM_MAX_HEIGHT);
@@ -294,9 +395,43 @@ fn maybe_attach_frame_image(
                 height,
                 data: Arc::from(data),
             });
+            return (request, Some((width, height)));
         }
     }
-    request
+    (request, None)
+}
+
+fn generate_chat_or_prompt(
+    client: &LlmClient,
+    mut request: LlmRequest,
+    cancel: &CancelFlag,
+) -> AgentResult<String> {
+    if request.messages.is_empty() && !request.prompt.is_empty() {
+        request.messages = vec![Message::user(request.prompt.clone())];
+    }
+    let fallback_req = {
+        let mut r = request.clone();
+        r.messages.clear();
+        r
+    };
+
+    let run_once = |req: LlmRequest| -> Result<String, ManagerError> {
+        let stream = client.generate_stream(req, cancel.clone())?;
+        let (text, _finish) = stream.collect_text()?;
+        Ok(text)
+    };
+
+    match run_once(request) {
+        Ok(text) => Ok(text),
+        Err(ManagerError::Core(ref err)) if err.to_string().contains("no chat template") => {
+            run_once(fallback_req).map_err(|e| match e {
+                ManagerError::Cancelled => AgentError::Cancelled,
+                other => AgentError::Manager(other),
+            })
+        }
+        Err(ManagerError::Cancelled) => Err(AgentError::Cancelled),
+        Err(other) => Err(AgentError::Manager(other)),
+    }
 }
 
 impl Planner for UnifiedSingleModelAgent {
@@ -312,29 +447,10 @@ impl Planner for UnifiedSingleModelAgent {
         }
 
         let client = self.manager.llm(self.planner_target.clone())?;
-        let history_json = serde_json::to_string(history)?;
-        let prompt = format!(
-            "You are a desktop automation planner.\n\
-             Instruction: {instruction}\n\
-             Screen frame: {}x{} (sequence {}).\n\
-             Previous steps: {history_json}\n\
-             Respond with a JSON object containing keys: thought, target_desc, action (one of {:?}), and optional text.",
-            frame.width, frame.height, frame.sequence, SUPPORTED_ACTIONS
-        );
+        let request =
+            build_planner_request(instruction, frame, history, client.capabilities().vision)?;
 
-        let request = maybe_attach_frame_image(
-            LlmRequest::from_prompt(prompt)
-                .with_priority(Priority::Interactive)
-                .with_json_schema(plan_step_json_schema()),
-            client.capabilities().vision,
-            frame,
-        );
-
-        let stream = client.generate_stream(request, cancel.clone())?;
-        let (text, _finish) = stream.collect_text().map_err(|e| match e {
-            ManagerError::Cancelled => AgentError::Cancelled,
-            other => AgentError::Manager(other),
-        })?;
+        let text = generate_chat_or_prompt(&client, request, cancel)?;
 
         let trimmed = strip_code_fences(&text);
         let step: PlanStep = serde_json::from_str(trimmed).map_err(|e| {
@@ -356,88 +472,118 @@ impl Grounder for UnifiedSingleModelAgent {
         }
 
         let client = self.manager.llm(self.grounder_target.clone())?;
-        let is_uitars = client
-            .model_id()
-            .as_str()
-            .to_ascii_lowercase()
-            .contains("uitars")
-            || client
-                .model_id()
-                .as_str()
-                .to_ascii_lowercase()
-                .contains("ui-tars");
+        let model_id_lower = client.model_id().as_str().to_ascii_lowercase();
+        let is_uitars = model_id_lower.contains("uitars") || model_id_lower.contains("ui-tars");
 
-        let (prompt, use_json_schema) = if is_uitars {
-            (
-                format!(
-                    "You are a GUI agent. You are given a task and a screenshot.\n\
-                     ## Output Format\n\
-                     Thought: ...\n\
-                     Action: click(start_box='(x,y)')\n\
-                     Note: x and y are integers in 0..1000 normalized to the screenshot.\n\
-                     ## User Instruction\n\
-                     Locate and click: {}",
-                    plan.target_desc
-                ),
-                false,
-            )
-        } else {
-            (
-                format!(
-                    "You are a desktop UI grounder.\n\
-                     Locate the target element on a {}x{} screen using normalized 0..=1000 coordinates.\n\
-                     Thought: {}\n\
-                     Action: {}\n\
-                     Target description: {}\n\
-                     Respond with JSON {{\"x\": <0..1000>, \"y\": <0..1000>}}.",
-                    frame.width, frame.height, plan.thought, plan.action, plan.target_desc
-                ),
-                true,
-            )
-        };
+        let (request, pixel_dims) =
+            build_grounder_request(plan, frame, is_uitars, client.capabilities().vision);
 
-        let mut req = LlmRequest::from_prompt(prompt).with_priority(Priority::Interactive);
-        if use_json_schema {
-            req = req.with_json_schema(coord_json_schema());
+        let text = generate_chat_or_prompt(&client, request, cancel)?;
+        if self.debug {
+            eprintln!(
+                "[DEBUG] grounder raw output (model={}, pixel_dims={:?}): {:?}",
+                client.model_id(),
+                pixel_dims,
+                text.trim()
+            );
         }
-        let request = maybe_attach_frame_image(req, client.capabilities().vision, frame);
 
-        let stream = client.generate_stream(request, cancel.clone())?;
-        let (text, _finish) = stream.collect_text().map_err(|e| match e {
-            ManagerError::Cancelled => AgentError::Cancelled,
-            other => AgentError::Manager(other),
-        })?;
-
-        parse_grounded_coord(&text)
+        parse_grounded_coord_scaled(&text, pixel_dims)
     }
 }
 
-/// Parses either JSON `{"x": u, "y": v}` or native UI-TARS `start_box='(x,y)'` / `(x, y)` coordinates.
+/// Parses either JSON `{"x": u, "y": v}` or native UI-TARS `<point>x y</point>` / `start_box='(x,y)'` / `(x, y)` coordinates.
 pub fn parse_grounded_coord(raw: &str) -> AgentResult<NormalizedCoord> {
+    parse_grounded_coord_scaled(raw, None)
+}
+
+/// Parses grounded coordinates and optionally scales pixel-space coordinates `(x_px, y_px)`
+/// from `(img_w, img_h)` (used by Qwen2.5-VL / UI-TARS-1.5) into normalized `[0, 1000]` coordinates.
+pub fn parse_grounded_coord_scaled(
+    raw: &str,
+    pixel_image_dims: Option<(u32, u32)>,
+) -> AgentResult<NormalizedCoord> {
     let trimmed = strip_code_fences(raw);
+    let scale_pair = |x: f64, y: f64| -> NormalizedCoord {
+        if let Some((img_w, img_h)) = pixel_image_dims
+            && img_w > 0
+            && img_h > 0
+        {
+            let max_norm = NORMALIZED_MAX as f64;
+            let u = ((x / img_w as f64) * max_norm).round().clamp(0.0, max_norm) as u16;
+            let v = ((y / img_h as f64) * max_norm).round().clamp(0.0, max_norm) as u16;
+            NormalizedCoord::clamped(u, v)
+        } else {
+            NormalizedCoord::clamped(x.round().clamp(0.0, 1000.0) as u16, y.round().clamp(0.0, 1000.0) as u16)
+        }
+    };
+
     if let Ok(point) = serde_json::from_str::<GroundedPoint>(trimmed) {
+        if pixel_image_dims.is_some() {
+            return Ok(scale_pair(point.x as f64, point.y as f64));
+        }
         return NormalizedCoord::new(point.x, point.y)
             .map_err(|e| AgentError::InvalidAction(e.to_string()));
     }
-    // Parse native UI-TARS `start_box='(x,y)'` or `(x, y)` coordinate pair.
+
+    // 1. Parse `<point>x y</point>` or `<box>x1 y1 x2 y2</box>` XML tags (UI-TARS-1.5 native format).
+    for (open_tag, close_tag) in [("<point>", "</point>"), ("<box>", "</box>")] {
+        if let Some(start) = trimmed.find(open_tag) {
+            let after = &trimmed[start + open_tag.len()..];
+            if let Some(end) = after.find(close_tag) {
+                let nums: Vec<f64> = after[..end]
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| s.parse::<f64>().ok())
+                    .collect();
+                if nums.len() >= 4 {
+                    return Ok(scale_pair(
+                        0.5 * (nums[0] + nums[2]),
+                        0.5 * (nums[1] + nums[3]),
+                    ));
+                } else if nums.len() >= 2 {
+                    return Ok(scale_pair(nums[0], nums[1]));
+                }
+            }
+        }
+    }
+
+    // 2. Parse `start_box='(x,y)'`, `point='(x,y)'`, or `(x, y)` coordinate tuple.
     let search = trimmed
         .find("start_box")
+        .or_else(|| trimmed.find("point="))
         .map(|idx| &trimmed[idx..])
         .unwrap_or(trimmed);
     if let Some(open) = search.find('(') {
         let rest = &search[open + 1..];
         if let Some(close) = rest.find(')') {
             let inner = &rest[..close];
-            let nums: Vec<u16> = inner
+            let nums: Vec<f64> = inner
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|s| !s.is_empty())
-                .filter_map(|s| s.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u16>().ok())
+                .filter_map(|s| {
+                    s.trim_matches(|c: char| !c.is_ascii_digit() && c != '.')
+                        .parse::<f64>()
+                        .ok()
+                })
                 .collect();
-            if nums.len() >= 2 {
-                return Ok(NormalizedCoord::clamped(nums[0], nums[1]));
+            if nums.len() >= 4 {
+                return Ok(scale_pair(
+                    0.5 * (nums[0] + nums[2]),
+                    0.5 * (nums[1] + nums[3]),
+                ));
+            } else if nums.len() >= 2 {
+                if pixel_image_dims.is_none() {
+                    return Ok(NormalizedCoord::clamped(
+                        nums[0].round().clamp(0.0, 65535.0) as u16,
+                        nums[1].round().clamp(0.0, 65535.0) as u16,
+                    ));
+                }
+                return Ok(scale_pair(nums[0], nums[1]));
             }
         }
     }
+
     Err(AgentError::InvalidAction(format!(
         "grounder produced unparseable coordinates: {trimmed}"
     )))
@@ -826,6 +972,7 @@ pub struct DiveSession {
     os: Arc<dyn OsAdapter>,
     planner: Arc<dyn Planner>,
     grounder: Arc<dyn Grounder>,
+    vjepa_refiner: Option<(Arc<dyn Grounder>, u32, u16)>,
     config: DiveSessionConfig,
     two_pass_crop_size: Option<u32>,
     max_stuck_steps: usize,
@@ -844,6 +991,7 @@ impl DiveSession {
             os,
             planner,
             grounder,
+            vjepa_refiner: None,
             config,
             two_pass_crop_size: None,
             max_stuck_steps: DEFAULT_MAX_STUCK_STEPS,
@@ -855,6 +1003,20 @@ impl DiveSession {
     /// Enable or disable per-step `[DEBUG]` agent reasoning, grounding, and OS action logs.
     pub fn with_debug(mut self, debug: bool) -> Self {
         self.debug = debug;
+        self
+    }
+
+    /// Attach a sub-millisecond V-JEPA 2 Decision Head local refiner over a `crop_size x crop_size`
+    /// native-pixel window around the VLM's coarse target, bounded to `±max_delta` normalized units.
+    pub fn with_vjepa_refiner(
+        mut self,
+        refiner: Arc<dyn Grounder>,
+        crop_size: u32,
+        max_delta: u16,
+    ) -> Self {
+        if crop_size > 0 {
+            self.vjepa_refiner = Some((refiner, crop_size, max_delta));
+        }
         self
     }
 
@@ -1020,7 +1182,51 @@ impl DiveSession {
                 ));
             }
 
-            let coord = if let Some(crop_size) = self.two_pass_crop_size
+            let coord = if let Some((refiner, crop_size, max_delta)) = &self.vjepa_refiner
+                && is_click_action(&plan.action)
+                && frame.width > 0
+                && frame.height > 0
+            {
+                let t0 = Instant::now();
+                let crop = compute_crop_window(coarse, frame.width, frame.height, *crop_size);
+                let cropped_frame = crop_captured_frame(&frame, crop);
+                match refiner.ground(&plan, &cropped_frame, &cancel) {
+                    Ok(fine_local) => {
+                        let jepa_global =
+                            reproject_crop_coord(fine_local, crop, frame.width, frame.height);
+                        let du = (jepa_global.u as i32 - coarse.u as i32) / 4;
+                        let dv = (jepa_global.v as i32 - coarse.v as i32) / 4;
+                        let cap = *max_delta as i32;
+                        let u = (coarse.u as i32 + du.clamp(-cap, cap)).clamp(0, 1000) as u16;
+                        let v = (coarse.v as i32 + dv.clamp(-cap, cap)).clamp(0, 1000) as u16;
+                        let refined = NormalizedCoord::clamped(u, v);
+                        if self.debug {
+                            eprintln!(
+                                "[DEBUG] [step {step}] vjepa2 decision head ({:.2}ms): coarse=({}, {}) -> jepa_crop=({}, {}) -> refined=({}, {})",
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                coarse.u,
+                                coarse.v,
+                                jepa_global.u,
+                                jepa_global.v,
+                                refined.u,
+                                refined.v
+                            );
+                        }
+                        refined
+                    }
+                    Err(AgentError::Cancelled)
+                    | Err(AgentError::Manager(ManagerError::Cancelled)) => {
+                        cancel.cancel();
+                        let _ = self.os.flush_pending_input();
+                        return Ok(self.finish_report(
+                            SessionStopReason::Cancelled,
+                            history,
+                            trajectory_path,
+                        ));
+                    }
+                    Err(_) => coarse,
+                }
+            } else if let Some(crop_size) = self.two_pass_crop_size
                 && is_click_action(&plan.action)
                 && frame.width > 0
                 && frame.height > 0
@@ -1142,4 +1348,264 @@ fn strip_code_fences(raw: &str) -> &str {
         }
     }
     trimmed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os::{CapturedFrame, MouseButton, OsResult, RegionRect, UiAction};
+    use std::sync::Mutex;
+
+    struct FixedGrounder(NormalizedCoord);
+    impl Grounder for FixedGrounder {
+        fn ground(
+            &self,
+            _plan: &PlanStep,
+            _frame: &CapturedFrame,
+            _cancel: &CancelFlag,
+        ) -> AgentResult<NormalizedCoord> {
+            Ok(self.0)
+        }
+    }
+
+    struct DummyOs {
+        frame: CapturedFrame,
+        actions: Mutex<Vec<UiAction>>,
+        kill: KillSwitchFlag,
+    }
+
+    impl OsAdapter for DummyOs {
+        fn capture_frame(&self) -> OsResult<CapturedFrame> {
+            Ok(self.frame.clone())
+        }
+        fn accessibility_tree(&self) -> Option<crate::os::AccessibilityTree> {
+            None
+        }
+        fn inject_action(&self, action: &UiAction) -> OsResult<()> {
+            self.actions.lock().unwrap().push(action.clone());
+            Ok(())
+        }
+        fn flush_pending_input(&self) -> OsResult<()> {
+            Ok(())
+        }
+        fn kill_switch_flag(&self) -> KillSwitchFlag {
+            self.kill.clone()
+        }
+    }
+
+    struct SingleClickPlanner;
+    impl Planner for SingleClickPlanner {
+        fn plan(
+            &self,
+            _instruction: &str,
+            _frame: &CapturedFrame,
+            history: &[ActionSchema],
+            _cancel: &CancelFlag,
+        ) -> AgentResult<PlanStep> {
+            if history.is_empty() {
+                Ok(PlanStep {
+                    thought: "click chrome".into(),
+                    target_desc: "Google Chrome icon in taskbar".into(),
+                    action: "click".into(),
+                    text: None,
+                })
+            } else {
+                Ok(PlanStep {
+                    thought: "done".into(),
+                    target_desc: String::new(),
+                    action: "done".into(),
+                    text: None,
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_uitars_pixel_coord_scales_point_xml_and_start_box_from_image_dims() {
+        // Bottom taskbar icon at (672, 738) inside a 1344x756 image -> normalized (500, 976).
+        let xml_out = "Thought: Chrome is at the bottom taskbar.\nAction: click(point='<point>672 738</point>')";
+        let coord = parse_grounded_coord_scaled(xml_out, Some((1344, 756)))
+            .expect("must parse UI-TARS <point>x y</point>");
+        assert_eq!(coord, NormalizedCoord::clamped(500, 976));
+
+        let box_out = "Thought: ...\nAction: click(start_box='(672, 738)')";
+        let coord2 = parse_grounded_coord_scaled(box_out, Some((1344, 756)))
+            .expect("must parse UI-TARS start_box='(x, y)'");
+        assert_eq!(coord2, NormalizedCoord::clamped(500, 976));
+    }
+
+    #[test]
+    fn test_planner_and_grounder_requests_use_greedy_deterministic_sampling() {
+        let frame = CapturedFrame {
+            width: 1344,
+            height: 756,
+            rgba: vec![64u8; 1344 * 756 * 4],
+            region: RegionRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1344.0,
+                height: 756.0,
+                scale: 1.0,
+            },
+            sequence: 1,
+        };
+        let plan = PlanStep {
+            thought: "click chrome".into(),
+            target_desc: "Google Chrome icon in taskbar".into(),
+            action: "click".into(),
+            text: None,
+        };
+
+        let planner_req = build_planner_request("Open Google Chrome", &frame, &[], true)
+            .expect("planner request must build");
+        let planner_sampling = planner_req
+            .sampling
+            .as_ref()
+            .expect("planner request must explicitly set greedy sampling");
+        assert_eq!(planner_sampling.temperature, 0.0);
+
+        let (uitars_req, _) = build_grounder_request(&plan, &frame, true, true);
+        let uitars_sampling = uitars_req
+            .sampling
+            .as_ref()
+            .expect("UI-TARS grounder request must explicitly set greedy sampling");
+        assert_eq!(uitars_sampling.temperature, 0.0);
+        assert_eq!(uitars_req.max_tokens, Some(256));
+
+        let (generic_req, _) = build_grounder_request(&plan, &frame, false, true);
+        let generic_sampling = generic_req
+            .sampling
+            .as_ref()
+            .expect("generic grounder request must explicitly set greedy sampling");
+        assert_eq!(generic_sampling.temperature, 0.0);
+        assert_eq!(generic_req.max_tokens, Some(256));
+    }
+
+    #[test]
+    fn test_uitars_grounder_prompt_uses_native_thought_and_start_box_format() {
+        let frame = CapturedFrame {
+            width: 1344,
+            height: 756,
+            rgba: vec![0u8; 1344 * 756 * 4],
+            region: RegionRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1344.0,
+                height: 756.0,
+                scale: 1.0,
+            },
+            sequence: 1,
+        };
+        let plan = PlanStep {
+            thought: "open browser".into(),
+            target_desc: "Google Chrome icon in bottom taskbar".into(),
+            action: "click".into(),
+            text: None,
+        };
+
+        let (req, _) = build_grounder_request(&plan, &frame, true, true);
+        assert!(
+            req.prompt.contains("Thought: ..."),
+            "UI-TARS prompt must include `Thought: ...`, got:\n{}",
+            req.prompt
+        );
+        assert!(
+            req.prompt.contains("Action: ..."),
+            "UI-TARS prompt must include `Action: ...`, got:\n{}",
+            req.prompt
+        );
+        assert!(
+            req.prompt.contains("click(start_box='(x1,y1)')"),
+            "UI-TARS prompt must include `click(start_box='(x1,y1)')`, got:\n{}",
+            req.prompt
+        );
+        assert!(req.prompt.contains("Google Chrome icon in bottom taskbar"));
+        assert!(req.json_schema.is_none());
+    }
+
+    #[test]
+    fn test_align_dims_to_qwen_vl_grid_and_crop_coord_scaling() {
+        assert_eq!(align_dims_to_qwen_vl_grid(512, 512), (504, 504));
+        assert_eq!(align_dims_to_qwen_vl_grid(1344, 756), (1344, 756));
+        assert_eq!(align_dims_to_qwen_vl_grid(10, 10), (28, 28));
+
+        // On a 512x512 crop, Qwen2.5-VL's 28px smart_resize aligns the image to 504x504.
+        // Center pixel (252, 252) in the 504x504 grid must scale to exact normalized (500, 500).
+        let crop_frame = CapturedFrame {
+            width: 512,
+            height: 512,
+            rgba: vec![128u8; 512 * 512 * 4],
+            region: RegionRect {
+                x: 0.0,
+                y: 0.0,
+                width: 512.0,
+                height: 512.0,
+                scale: 1.0,
+            },
+            sequence: 2,
+        };
+        let plan = PlanStep {
+            thought: "refine click".into(),
+            target_desc: "center icon".into(),
+            action: "click".into(),
+            text: None,
+        };
+        let (_req, pixel_dims) = build_grounder_request(&plan, &crop_frame, true, true);
+        assert_eq!(pixel_dims, Some((504, 504)));
+
+        let out = "Thought: The icon is dead center.\nAction: click(start_box='(252,252)')";
+        let coord = parse_grounded_coord_scaled(out, pixel_dims)
+            .expect("must parse and scale UI-TARS start_box coord");
+        assert_eq!(coord, NormalizedCoord::clamped(500, 500));
+    }
+
+    #[test]
+    fn test_vjepa_refiner_stage_bounds_delta_around_vlm_coarse_point() {
+        let frame = CapturedFrame {
+            width: 3840,
+            height: 2160,
+            rgba: vec![32u8; 3840 * 2160 * 4],
+            region: RegionRect {
+                x: 0.0,
+                y: 0.0,
+                width: 3840.0,
+                height: 2160.0,
+                scale: 1.0,
+            },
+            sequence: 1,
+        };
+        let os = Arc::new(DummyOs {
+            frame,
+            actions: Mutex::new(Vec::new()),
+            kill: KillSwitchFlag::new(),
+        });
+        // Coarse VLM hits (500, 976); refiner tries extreme corner (1000, 0) inside 256x256 crop,
+        // but bounded refiner must never drift more than max_delta=12 normalized units from coarse!
+        let session = DiveSession::new(
+            os.clone(),
+            Arc::new(SingleClickPlanner),
+            Arc::new(FixedGrounder(NormalizedCoord::clamped(500, 976))),
+            DiveSessionConfig {
+                max_steps: 4,
+                record_dir: None,
+            },
+        )
+        .with_vjepa_refiner(Arc::new(FixedGrounder(NormalizedCoord::clamped(1000, 0))), 256, 12);
+
+        let report = session.run_instruction("Open Google Chrome").unwrap();
+        assert_eq!(report.stop_reason, SessionStopReason::Completed);
+        let actions = os.actions.lock().unwrap();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            UiAction::Click { coord, button } => {
+                assert_eq!(*button, MouseButton::Left);
+                assert!(
+                    (coord.u as i32 - 500).abs() <= 12 && (coord.v as i32 - 976).abs() <= 12,
+                    "bounded V-JEPA refiner drifted too far from VLM coarse coord: {:?}",
+                    coord
+                );
+            }
+            other => panic!("expected Click, got {other:?}"),
+        }
+    }
 }
