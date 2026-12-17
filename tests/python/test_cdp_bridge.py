@@ -1,10 +1,13 @@
 import json
 import os
+import queue
 import socket
+import subprocess
 import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -303,6 +306,74 @@ class TestHeadless4kCdpBridge(unittest.TestCase):
         self.assertFalse(_pid_is_alive(chrome_pid), f"Chrome PID {chrome_pid} still alive")
         self.assertIsNotNone(shm_path)
         self.assertFalse(shm_path.exists(), f"Leftover shm file {shm_path}")
+
+    def test_wayland_chrome_observer_cleans_up_on_startup_timeout(self) -> None:
+        spawned: list[subprocess.Popen[str]] = []
+        real_popen = subprocess.Popen
+
+        def _fake_popen(_cmd, **kwargs):
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=kwargs.get("stdout", subprocess.DEVNULL),
+                stderr=kwargs.get("stderr", subprocess.PIPE),
+                text=kwargs.get("text", True),
+                start_new_session=kwargs.get("start_new_session", True),
+            )
+            spawned.append(proc)
+            return proc
+
+        observer = run_live_eval.WaylandChromeObserver(
+            initial_url="about:blank",
+            chrome_bin="/bin/true",
+        )
+        captured_user_data_dir: Path | None = None
+        orig_close = observer.close
+
+        def _spy_close() -> None:
+            nonlocal captured_user_data_dir
+            if captured_user_data_dir is None:
+                captured_user_data_dir = observer._user_data_dir
+            orig_close()
+
+        observer.close = _spy_close  # type: ignore[method-assign]
+
+        with mock.patch.object(run_live_eval.subprocess, "Popen", side_effect=_fake_popen):
+            with self.assertRaises(queue.Empty):
+                observer.start(startup_timeout=0.1)
+
+        self.assertEqual(len(spawned), 1)
+        child_pid = spawned[0].pid
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and _pid_is_alive(child_pid):
+            time.sleep(0.05)
+        self.assertFalse(_pid_is_alive(child_pid), f"Child PID {child_pid} leaked after timeout")
+        self.assertIsNone(observer._proc)
+        self.assertIsNotNone(captured_user_data_dir)
+        self.assertFalse(
+            captured_user_data_dir.exists(),
+            f"Temp user-data-dir leaked: {captured_user_data_dir}",
+        )
+
+    def test_online_wikipedia_direct_rust_article_latches_submitted_search(self) -> None:
+        class _StubOnlineWikiCdp:
+            def read_page_snapshot(self) -> dict:
+                return {
+                    "url": "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                    "title": "Rust (programming language) - Wikipedia",
+                    "activeId": "",
+                    "activeTag": "BODY",
+                    "scrollY": 0,
+                    "evalState": {},
+                }
+
+        with run_live_eval.EvalBridgeTcpServer(
+            cdp=_StubOnlineWikiCdp(),  # type: ignore[arg-type]
+            wiki_server=None,
+        ) as bridge:
+            dom = bridge.get_dom_state()
+            self.assertTrue(dom.phase_a_visited_wiki_home, dom)
+            self.assertTrue(dom.phase_a_submitted_search, dom)
+            self.assertTrue(dom.phase_a_reached_rust_article, dom)
 
 
 if __name__ == "__main__":

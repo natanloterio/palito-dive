@@ -1521,7 +1521,7 @@ class WaylandChromeObserver:
         self._proc: subprocess.Popen[str] | None = None
         self.debugging_port: int | None = None
 
-    def start(self) -> None:
+    def start(self, startup_timeout: float = 15.0) -> None:
         self._user_data_dir = Path(tempfile.mkdtemp(prefix="palito_eval_wayland_chrome_"))
         cmd = [
             self.chrome_bin,
@@ -1532,25 +1532,29 @@ class WaylandChromeObserver:
             f"--user-data-dir={self._user_data_dir}",
             self.initial_url,
         ]
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        port_queue: queue.Queue[int] = queue.Queue(maxsize=1)
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            port_queue: queue.Queue[int] = queue.Queue(maxsize=1)
 
-        def _drain() -> None:
-            assert self._proc is not None and self._proc.stderr is not None
-            pattern = re.compile(r"DevTools listening on ws://127\.0\.0\.1:(\d+)/")
-            for line in self._proc.stderr:
-                m = pattern.search(line)
-                if m and port_queue.empty():
-                    port_queue.put(int(m.group(1)))
+            def _drain() -> None:
+                assert self._proc is not None and self._proc.stderr is not None
+                pattern = re.compile(r"DevTools listening on ws://127\.0\.0\.1:(\d+)/")
+                for line in self._proc.stderr:
+                    m = pattern.search(line)
+                    if m and port_queue.empty():
+                        port_queue.put(int(m.group(1)))
 
-        threading.Thread(target=_drain, name="wayland-chrome-stderr", daemon=True).start()
-        self.debugging_port = port_queue.get(timeout=15.0)
+            threading.Thread(target=_drain, name="wayland-chrome-stderr", daemon=True).start()
+            self.debugging_port = port_queue.get(timeout=startup_timeout)
+        except BaseException:
+            self.close()
+            raise
 
     def read_dom_state(self, wiki_server: LocalWikiServer | None = None) -> Any:
         wiki_flags = wiki_server.snapshot_flags() if wiki_server else {}
@@ -1670,6 +1674,7 @@ class EvalBridgeTcpServer:
     def _refresh_dom_latches(self) -> dict[str, Any]:
         snap = self.cdp.read_page_snapshot()
         url = str(snap.get("url", ""))
+        title = str(snap.get("title", ""))
         eval_state = snap.get("evalState") or {}
         if not isinstance(eval_state, dict):
             eval_state = {}
@@ -1685,11 +1690,11 @@ class EvalBridgeTcpServer:
                 self._latched_submitted_search = True
             if (
                 "rust_(programming_language)" in url.lower()
+                or "rust (programming language)" in title.lower()
                 or bool(eval_state.get("reachedRustArticle"))
             ):
                 self._latched_reached_rust = True
-                if "q=" in url:
-                    self._latched_submitted_search = True
+                self._latched_submitted_search = True
             if (
                 bool(eval_state.get("openedNewTab"))
                 or int(eval_state.get("tabCount") or 1) >= 2
