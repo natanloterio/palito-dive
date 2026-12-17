@@ -1335,8 +1335,9 @@ fn log_layer_shell_fallback_once(compositor_name: Option<&str>) {
     LAYER_SHELL_FALLBACK_NOTICE.call_once(|| {
         let compositor = compositor_name.unwrap_or("Wayland compositor");
         eprintln!(
-            "[palito-dive] info: {compositor} does not advertise {WLR_LAYER_SHELL_PROTOCOL}; \
-             falling back to floating-island-only NoopOverlay"
+            "[{}] [palito-dive] info: {compositor} does not advertise {WLR_LAYER_SHELL_PROTOCOL}; \
+             falling back to floating-island-only NoopOverlay",
+            crate::log_ts()
         );
     });
 }

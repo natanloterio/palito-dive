@@ -482,10 +482,13 @@ impl Grounder for UnifiedSingleModelAgent {
         let (request, pixel_dims) =
             build_grounder_request(plan, frame, is_uitars, client.capabilities().vision);
 
+        let t_ground = Instant::now();
         let text = generate_chat_or_prompt(&client, request, cancel)?;
         if self.debug {
             eprintln!(
-                "[DEBUG] grounder raw output (model={}, pixel_dims={:?}): {:?}",
+                "[{}] [DEBUG] grounder raw output ({:.2}ms, model={}, pixel_dims={:?}): {:?}",
+                crate::log_ts(),
+                t_ground.elapsed().as_secs_f64() * 1000.0,
                 client.model_id(),
                 pixel_dims,
                 text.trim()
@@ -1080,6 +1083,7 @@ impl DiveSession {
         instruction: &str,
         cancel: CancelFlag,
     ) -> AgentResult<SessionReport> {
+        let session_start = Instant::now();
         let recorder = match &self.config.record_dir {
             Some(dir) => Some(TrajectoryRecorder::new(dir)?),
             None => None,
@@ -1097,14 +1101,20 @@ impl DiveSession {
                     SessionStopReason::Cancelled,
                     history,
                     trajectory_path,
+                    session_start,
                 ));
             }
 
+            let t_cap = Instant::now();
             let frame = self.os.capture_frame()?;
             if self.debug {
                 eprintln!(
-                    "[DEBUG] [step {step}] capturing frame ({}x{}) ...",
-                    frame.width, frame.height
+                    "[{}] [DEBUG] [step {step}] captured frame ({}x{}, seq={}) in {:.2}ms",
+                    crate::log_ts(),
+                    frame.width,
+                    frame.height,
+                    frame.sequence,
+                    t_cap.elapsed().as_secs_f64() * 1000.0
                 );
             }
 
@@ -1113,6 +1123,7 @@ impl DiveSession {
                     SessionStopReason::Cancelled,
                     history,
                     trajectory_path,
+                    session_start,
                 ));
             }
 
@@ -1129,6 +1140,7 @@ impl DiveSession {
                             SessionStopReason::StuckDetected,
                             history,
                             trajectory_path,
+                            session_start,
                         ));
                     }
                 } else {
@@ -1136,6 +1148,7 @@ impl DiveSession {
                 }
             }
 
+            let t_plan = Instant::now();
             let plan = match self.planner.plan(instruction, &frame, &history, &cancel) {
                 Ok(plan) => plan,
                 Err(AgentError::Cancelled)
@@ -1146,15 +1159,20 @@ impl DiveSession {
                         SessionStopReason::Cancelled,
                         history,
                         trajectory_path,
+                        session_start,
                     ));
                 }
                 Err(err) => return Err(err),
             };
+            let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
 
             if self.debug {
                 eprintln!(
-                    "[DEBUG] [step {step}] planner reasoning: thought=\"{}\" target=\"{}\" action={:?}",
-                    plan.thought, plan.target_desc, plan.action
+                    "[{}] [DEBUG] [step {step}] planner ({plan_ms:.2}ms): thought=\"{}\" target=\"{}\" action={:?}",
+                    crate::log_ts(),
+                    plan.thought,
+                    plan.target_desc,
+                    plan.action
                 );
             }
 
@@ -1163,6 +1181,7 @@ impl DiveSession {
                     SessionStopReason::Cancelled,
                     history,
                     trajectory_path,
+                    session_start,
                 ));
             }
 
@@ -1171,9 +1190,11 @@ impl DiveSession {
                     SessionStopReason::Completed,
                     history,
                     trajectory_path,
+                    session_start,
                 ));
             }
 
+            let t_ground_step = Instant::now();
             let coord = if is_pointer_action(&plan.action) {
                 let coarse = match self.grounder.ground(&plan, &frame, &cancel) {
                     Ok(coord) => coord,
@@ -1185,6 +1206,7 @@ impl DiveSession {
                             SessionStopReason::Cancelled,
                             history,
                             trajectory_path,
+                            session_start,
                         ));
                     }
                     Err(err) => return Err(err),
@@ -1195,6 +1217,7 @@ impl DiveSession {
                         SessionStopReason::Cancelled,
                         history,
                         trajectory_path,
+                        session_start,
                     ));
                 }
 
@@ -1218,7 +1241,8 @@ impl DiveSession {
                             let refined = NormalizedCoord::clamped(u, v);
                             if self.debug {
                                 eprintln!(
-                                    "[DEBUG] [step {step}] vjepa2 decision head ({:.2}ms): coarse=({}, {}) -> jepa_crop=({}, {}) -> refined=({}, {})",
+                                    "[{}] [DEBUG] [step {step}] vjepa2 decision head ({:.2}ms): coarse=({}, {}) -> jepa_crop=({}, {}) -> refined=({}, {})",
+                                    crate::log_ts(),
                                     t0.elapsed().as_secs_f64() * 1000.0,
                                     coarse.u,
                                     coarse.v,
@@ -1238,6 +1262,7 @@ impl DiveSession {
                                 SessionStopReason::Cancelled,
                                 history,
                                 trajectory_path,
+                                session_start,
                             ));
                         }
                         Err(_) => coarse,
@@ -1259,6 +1284,7 @@ impl DiveSession {
                                 SessionStopReason::Cancelled,
                                 history,
                                 trajectory_path,
+                                session_start,
                             ));
                         }
                         Err(err) => return Err(err),
@@ -1269,6 +1295,7 @@ impl DiveSession {
                             SessionStopReason::Cancelled,
                             history,
                             trajectory_path,
+                            session_start,
                         ));
                     }
 
@@ -1279,15 +1306,19 @@ impl DiveSession {
 
                 if self.debug {
                     eprintln!(
-                        "[DEBUG] [step {step}] grounder result: ({}, {}) | frame_diff={frame_diff:.4} | stuck_count={consecutive_stuck_steps}",
-                        resolved.u, resolved.v
+                        "[{}] [DEBUG] [step {step}] grounder result ({:.2}ms): ({}, {}) | frame_diff={frame_diff:.4} | stuck_count={consecutive_stuck_steps}",
+                        crate::log_ts(),
+                        t_ground_step.elapsed().as_secs_f64() * 1000.0,
+                        resolved.u,
+                        resolved.v
                     );
                 }
                 resolved
             } else {
                 if self.debug {
                     eprintln!(
-                        "[DEBUG] [step {step}] skipping grounder for non-pointer action {:?} | frame_diff={frame_diff:.4} | stuck_count={consecutive_stuck_steps}",
+                        "[{}] [DEBUG] [step {step}] skipping grounder for non-pointer action {:?} | frame_diff={frame_diff:.4} | stuck_count={consecutive_stuck_steps}",
+                        crate::log_ts(),
                         plan.action
                     );
                 }
@@ -1309,14 +1340,20 @@ impl DiveSession {
                     SessionStopReason::Cancelled,
                     history,
                     trajectory_path,
+                    session_start,
                 ));
             }
 
             if let Some(action) = ui_action {
-                if self.debug {
-                    eprintln!("[DEBUG] [step {step}] executing OS action: {action:?}");
-                }
+                let t_act = Instant::now();
                 self.os.inject_action(&action)?;
+                if self.debug {
+                    eprintln!(
+                        "[{}] [DEBUG] [step {step}] executed OS action ({:.2}ms): {action:?}",
+                        crate::log_ts(),
+                        t_act.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
             }
 
             if let Some(rec) = &recorder {
@@ -1331,6 +1368,7 @@ impl DiveSession {
             SessionStopReason::MaxStepsReached,
             history,
             trajectory_path,
+            session_start,
         ))
     }
 
@@ -1339,10 +1377,15 @@ impl DiveSession {
         stop_reason: SessionStopReason,
         history: Vec<ActionSchema>,
         trajectory_path: Option<PathBuf>,
+        session_start: Instant,
     ) -> SessionReport {
         let steps_executed = history.len();
         if self.debug {
-            eprintln!("[DEBUG] session stopped: {stop_reason:?} after {steps_executed} steps");
+            eprintln!(
+                "[{}] [DEBUG] session stopped: {stop_reason:?} after {steps_executed} steps ({:.2}ms)",
+                crate::log_ts(),
+                session_start.elapsed().as_secs_f64() * 1000.0
+            );
         }
         SessionReport {
             stop_reason,

@@ -523,7 +523,8 @@ fn run_interactive_floating_island(
                                 cfg.energy_threshold = compute_adaptive_vad_threshold(ambient_rms);
                                 cfg.hangover_frames = 20; // ~400 ms pause tolerance between words
                                 println!(
-                                    "[palito-dive] mic noise floor calibrated: ambient_rms={ambient_rms:.4}, vad_threshold={:.4}",
+                                    "[{}] [palito-dive] mic noise floor calibrated: ambient_rms={ambient_rms:.4}, vad_threshold={:.4}",
+                                    palito_dive::log_ts(),
                                     cfg.energy_threshold
                                 );
                                 vad = Some(VadDetector::new(cfg));
@@ -565,7 +566,7 @@ fn run_interactive_floating_island(
                                 }
                             }
                             VadEvent::SpeechStart => {
-                                println!("[palito-dive] VAD: speech started");
+                                println!("[{}] [palito-dive] VAD: speech started", palito_dive::log_ts());
                                 if stt_client.is_some() {
                                     utterance_pcm.clear();
                                     for pre in pre_roll.drain(..) {
@@ -598,7 +599,8 @@ fn run_interactive_floating_island(
                                         return;
                                     }
                                     println!(
-                                        "[palito-dive] VAD: speech ended ({:.2}s, {} samples)",
+                                        "[{}] [palito-dive] VAD: speech ended ({:.2}s, {} samples)",
+                                        palito_dive::log_ts(),
                                         pcm.len() as f32 / 16_000.0,
                                         pcm.len()
                                     );
@@ -607,14 +609,19 @@ fn run_interactive_floating_island(
                                     if !voice_island.is_busy() {
                                         voice_island.set_status("Transcribing...");
                                     }
+                                    let t_stt = std::time::Instant::now();
                                     match stt.transcribe(&whisper_pcm, CancelFlag::new()) {
                                         Ok(transcript) => {
+                                            let stt_ms = t_stt.elapsed().as_secs_f64() * 1000.0;
                                             let text = transcript.text.trim().to_string();
                                             let alnum_len = text
                                                 .chars()
                                                 .filter(|c| c.is_alphanumeric())
                                                 .count();
-                                            println!("[palito-dive] voice transcript: '{text}'");
+                                            println!(
+                                                "[{}] [palito-dive] voice transcript ({stt_ms:.1}ms): '{text}'",
+                                                palito_dive::log_ts()
+                                            );
                                             if alnum_len >= 3 {
                                                 voice_island.submit_command(text);
                                             } else if !voice_island.is_busy() {
@@ -623,7 +630,8 @@ fn run_interactive_floating_island(
                                         }
                                         Err(err) => {
                                             eprintln!(
-                                                "[palito-dive] STT transcription error: {err}"
+                                                "[{}] [palito-dive] STT transcription error: {err}",
+                                                palito_dive::log_ts()
                                             );
                                             if !voice_island.is_busy() {
                                                 voice_island.set_status("Listening...");
@@ -650,7 +658,8 @@ fn run_interactive_floating_island(
                             worker_island.set_status("Ready (Mic muted)");
                         }
                         println!(
-                            "[palito-dive] listening on microphone '{}' ({} Hz, {} ch -> 16 kHz mono)...",
+                            "[{}] [palito-dive] listening on microphone '{}' ({} Hz, {} ch -> 16 kHz mono)...",
+                            palito_dive::log_ts(),
                             handle.device_name(),
                             handle.input_sample_rate(),
                             handle.input_channels()
@@ -659,7 +668,8 @@ fn run_interactive_floating_island(
                     }
                     Err(err) => {
                         eprintln!(
-                            "[palito-dive] warning: failed to start live microphone: {err}"
+                            "[{}] [palito-dive] warning: failed to start live microphone: {err}",
+                            palito_dive::log_ts()
                         );
                         worker_island.set_status("Mic unavailable");
                         None
@@ -695,19 +705,31 @@ fn run_interactive_floating_island(
                 }
 
                 worker_island.set_status("Running...");
+                println!(
+                    "[{}] [palito-dive] starting instruction: '{cmd}'",
+                    palito_dive::log_ts()
+                );
+                let t_instr = std::time::Instant::now();
 
                 let (spoken, cancelled) = match session.run_instruction_with_cancel(&cmd, cancel) {
                     Ok(report) => {
+                        let instr_ms = t_instr.elapsed().as_secs_f64() * 1000.0;
                         let is_cancelled =
                             matches!(report.stop_reason, SessionStopReason::Cancelled);
                         worker_island
                             .set_step(report.steps_executed, format!("{:?}", report.stop_reason));
                         println!(
-                            "palito-dive finished: {:?} ({} steps executed)",
-                            report.stop_reason, report.steps_executed
+                            "[{}] palito-dive finished: {:?} ({} steps executed in {instr_ms:.1}ms)",
+                            palito_dive::log_ts(),
+                            report.stop_reason,
+                            report.steps_executed
                         );
                         if let Some(path) = report.trajectory_path {
-                            println!("trajectory written to: {}", path.display());
+                            println!(
+                                "[{}] trajectory written to: {}",
+                                palito_dive::log_ts(),
+                                path.display()
+                            );
                         }
                         (
                             spoken_confirmation_for_stop_reason(report.stop_reason),
@@ -715,7 +737,10 @@ fn run_interactive_floating_island(
                         )
                     }
                     Err(err) => {
-                        eprintln!("palito-dive error: {err}");
+                        eprintln!(
+                            "[{}] palito-dive error: {err}",
+                            palito_dive::log_ts()
+                        );
                         ("Stopped.", false)
                     }
                 };
@@ -728,7 +753,8 @@ fn run_interactive_floating_island(
                     }
                     if let Some(ref next_instr) = pending_barge_in {
                         println!(
-                            "[palito-dive] barge-in preempted previous task -> starting: '{next_instr}'"
+                            "[{}] [palito-dive] barge-in preempted previous task -> starting: '{next_instr}'",
+                            palito_dive::log_ts()
                         );
                         continue;
                     }
@@ -751,6 +777,8 @@ fn run_interactive_floating_island(
                     let tts_flag = Arc::clone(&tts_playing);
                     tts_flag.store(true, std::sync::atomic::Ordering::Release);
                     std::thread::spawn(move || {
+                        let t_tts = std::time::Instant::now();
+                        let label = text.clone();
                         let request = palito::audio::TtsRequest {
                             text,
                             voice: None,
@@ -759,8 +787,21 @@ fn run_interactive_floating_island(
                         let res =
                             palito_dive::voice::play_tts_stream(&tts_client, request, tts_cancel);
                         tts_flag.store(false, std::sync::atomic::Ordering::Release);
-                        if let Err(err) = res {
-                            eprintln!("[palito-dive] TTS playback error: {err}");
+                        match res {
+                            Ok(rep) => {
+                                println!(
+                                    "[{}] [palito-dive] TTS spoke {label:?} ({:.1}ms, aborted={})",
+                                    palito_dive::log_ts(),
+                                    t_tts.elapsed().as_secs_f64() * 1000.0,
+                                    rep.aborted_by_barge_in
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[{}] [palito-dive] TTS playback error: {err}",
+                                    palito_dive::log_ts()
+                                );
+                            }
                         }
                     });
                 }
@@ -781,7 +822,8 @@ fn run_interactive_floating_island(
         })?;
 
     println!(
-        "[palito-dive] Floating Island interactive mode ready. Type a command in the pill or click KILL SWITCH while idle to exit."
+        "[{}] [palito-dive] Floating Island interactive mode ready. Type a command in the pill or click KILL SWITCH while idle to exit.",
+        palito_dive::log_ts()
     );
     let ui_res = palito_dive::ui::run_floating_island_window(island.clone());
 
