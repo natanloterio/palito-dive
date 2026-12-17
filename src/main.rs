@@ -479,9 +479,11 @@ fn run_interactive_floating_island(
                 let default_vad_cfg = VadConfig::default();
                 let pre_roll_cap = default_vad_cfg.min_speech_frames.saturating_sub(1);
                 let mut vad: Option<VadDetector> = None;
+                let mut warmup_frames: usize = 0;
                 let mut calib_rms_sum: f32 = 0.0;
                 let mut calib_frames: usize = 0;
-                const CALIB_TARGET_FRAMES: usize = 25; // ~0.5s at 20 ms/frame
+                const WARMUP_SKIP_FRAMES: usize = 35; // ~0.7s ADC wakeup capacitor settling
+                const CALIB_TARGET_FRAMES: usize = 20; // ~0.4s steady-state noise floor calibration
                 const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 6; // 6s safety cap
                 let mut pre_roll: VecDeque<Vec<f32>> = VecDeque::with_capacity(pre_roll_cap);
                 let mut utterance_pcm: Vec<f32> = Vec::new();
@@ -493,8 +495,12 @@ fn run_interactive_floating_island(
                     Some(worker_island.mic_muted_atomic()),
                     Some(worker_island.mic_level_atomic()),
                     move |frame| {
-                        // Calibrate adaptive ambient noise floor during the first ~0.5s.
+                        // Allow ALSA/PipeWire ADC wakeup transient to settle, then calibrate ambient noise floor.
                         if vad.is_none() {
+                            if warmup_frames < WARMUP_SKIP_FRAMES {
+                                warmup_frames += 1;
+                                return;
+                            }
                             let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
                             let rms = if frame.is_empty() {
                                 0.0
@@ -506,7 +512,7 @@ fn run_interactive_floating_island(
                             if calib_frames >= CALIB_TARGET_FRAMES {
                                 let ambient_rms = calib_rms_sum / calib_frames as f32;
                                 let mut cfg = VadConfig::default();
-                                cfg.energy_threshold = (ambient_rms * 2.2).clamp(0.02, 0.04);
+                                cfg.energy_threshold = (ambient_rms * 2.5).clamp(0.012, 0.045);
                                 cfg.hangover_frames = 20; // ~400 ms pause tolerance between words
                                 println!(
                                     "[palito-dive] mic noise floor calibrated: ambient_rms={ambient_rms:.4}, vad_threshold={:.4}",
@@ -559,7 +565,7 @@ fn run_interactive_floating_island(
                             VadEvent::SpeechEnd => {
                                 if let Some(stt) = &stt_client {
                                     utterance_pcm.extend_from_slice(&frame);
-                                    let mut pcm = std::mem::take(&mut utterance_pcm);
+                                    let pcm = std::mem::take(&mut utterance_pcm);
                                     // Ignore sub-0.6s clicks/breaths that trigger Whisper hallucinations.
                                     if pcm.len() < 9_600 {
                                         if !voice_island.is_busy() {
@@ -567,24 +573,17 @@ fn run_interactive_floating_island(
                                         }
                                         return;
                                     }
-                                    // Peak-normalize quiet microphone captures (e.g. 27% PipeWire gain)
-                                    // so Whisper's mel spectrogram always sees clean speech-level amplitude.
-                                    let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-                                    if peak > 0.005 {
-                                        let gain = (0.85 / peak).min(15.0);
-                                        for s in &mut pcm {
-                                            *s = (*s * gain).clamp(-1.0, 1.0);
-                                        }
-                                    }
                                     println!(
                                         "[palito-dive] VAD: speech ended ({:.2}s, {} samples)",
                                         pcm.len() as f32 / 16_000.0,
                                         pcm.len()
                                     );
+                                    let whisper_pcm =
+                                        palito_dive::voice::prepare_whisper_pcm(&pcm);
                                     if !voice_island.is_busy() {
                                         voice_island.set_status("Transcribing...");
                                     }
-                                    match stt.transcribe(&pcm, CancelFlag::new()) {
+                                    match stt.transcribe(&whisper_pcm, CancelFlag::new()) {
                                         Ok(transcript) => {
                                             let text = transcript.text.trim().to_string();
                                             let alnum_len = text

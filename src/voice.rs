@@ -19,6 +19,44 @@ use thiserror::Error;
 pub const VOICE_SAMPLE_RATE_HZ: u32 = 16_000;
 /// Samples per 20 ms mono frame at [`VOICE_SAMPLE_RATE_HZ`] (320 samples).
 pub const VOICE_FRAME_SAMPLES: usize = 320;
+/// Exact 30-second 16 kHz PCM window (`480,000` samples -> `3000` mel frames -> `1500` encoder frames)
+/// required by OpenAI Whisper's positional embeddings so short utterances do not trigger `<|nospeech|>`.
+pub const WHISPER_CHUNK_SAMPLES: usize = (VOICE_SAMPLE_RATE_HZ as usize) * 30;
+
+/// Prepare a captured 16 kHz mono utterance for Whisper STT:
+/// 1. Removes any residual DC offset across the utterance,
+/// 2. Peak-normalizes quiet microphone captures (`peak > 0.005`, up to `25x` gain) to `0.85`,
+/// 3. Pads (with trailing `0.0` silence) or trims to [`WHISPER_CHUNK_SAMPLES`] (`30.0s`).
+pub fn prepare_whisper_pcm(raw_pcm: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0f32; WHISPER_CHUNK_SAMPLES];
+    let copy_len = raw_pcm.len().min(WHISPER_CHUNK_SAMPLES);
+    if copy_len == 0 {
+        return out;
+    }
+
+    let mut sum = 0.0f64;
+    for (dst, &src) in out[..copy_len].iter_mut().zip(&raw_pcm[..copy_len]) {
+        let s = sanitize_pcm_sample(src);
+        *dst = s;
+        sum += f64::from(s);
+    }
+    let mean = (sum / copy_len as f64) as f32;
+
+    let mut peak = 0.0f32;
+    for s in &mut out[..copy_len] {
+        *s -= mean;
+        peak = peak.max(s.abs());
+    }
+
+    if peak > 0.005 {
+        let gain = (0.85 / peak).min(25.0);
+        for s in &mut out[..copy_len] {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
+    }
+
+    out
+}
 
 /// Errors returned by [`VoiceController`], [`VoiceSpeaker`], or live microphone capture.
 #[derive(Debug, Error)]
@@ -432,7 +470,8 @@ impl VoiceController {
             VadEvent::SpeechEnd => {
                 self.utterance_pcm.extend_from_slice(frame);
                 let pcm = std::mem::take(&mut self.utterance_pcm);
-                let transcript = self.stt.transcribe(&pcm, CancelFlag::new())?;
+                let whisper_pcm = prepare_whisper_pcm(&pcm);
+                let transcript = self.stt.transcribe(&whisper_pcm, CancelFlag::new())?;
                 let instruction = transcript.text.trim();
                 if instruction.is_empty() {
                     return Ok(VoiceTurnEvent::EmptyTranscript);
@@ -453,8 +492,9 @@ impl VoiceController {
     }
 }
 
-/// Stateful streaming downmixer + linear resampler that converts arbitrary interleaved
-/// multi-channel `f32` PCM audio into fixed-size mono 16 kHz frames for [`VoiceController`].
+/// Stateful streaming downmixer + linear resampler + 1st-order high-pass DC blocker that converts
+/// arbitrary interleaved multi-channel `f32` PCM audio into fixed-size mono 16 kHz frames for
+/// [`VoiceController`].
 #[derive(Debug, Clone)]
 pub struct PcmResampler {
     input_sample_rate: u32,
@@ -465,6 +505,9 @@ pub struct PcmResampler {
     src_pos: f64,
     mono_buf: Vec<f32>,
     out_buf: Vec<f32>,
+    dc_initialized: bool,
+    dc_prev_x: f32,
+    dc_prev_y: f32,
 }
 
 impl PcmResampler {
@@ -499,7 +542,29 @@ impl PcmResampler {
             src_pos: 0.0,
             mono_buf: Vec::new(),
             out_buf: Vec::with_capacity(frame_len * 2),
+            dc_initialized: false,
+            dc_prev_x: 0.0,
+            dc_prev_y: 0.0,
         }
+    }
+
+    #[inline]
+    fn filter_dc(&mut self, sample: f32) -> f32 {
+        // 1st-order high-pass DC blocker: y[n] = x[n] - x[n-1] + R * y[n-1]
+        // At 16 kHz with R = 0.995, fc ~= 12.7 Hz: removes ADC DC bias & power-on capacitor drift
+        // while preserving 100% of human speech (85 Hz - 8 kHz) and zero-crossing rate.
+        const DC_POLE_R: f32 = 0.995;
+        let x = if sample.is_finite() { sample } else { 0.0 };
+        if !self.dc_initialized {
+            self.dc_initialized = true;
+            self.dc_prev_x = x;
+            self.dc_prev_y = 0.0;
+            return 0.0;
+        }
+        let y = x - self.dc_prev_x + DC_POLE_R * self.dc_prev_y;
+        self.dc_prev_x = x;
+        self.dc_prev_y = y;
+        y.clamp(-1.0, 1.0)
     }
 
     /// Push interleaved multi-channel `f32` samples and invoke `on_frame` for every complete
@@ -523,6 +588,7 @@ impl PcmResampler {
             }
         }
 
+        let prev_out_len = self.out_buf.len();
         if self.input_sample_rate == self.target_sample_rate {
             self.out_buf.append(&mut self.mono_buf);
         } else {
@@ -543,17 +609,25 @@ impl PcmResampler {
             }
         }
 
+        for i in prev_out_len..self.out_buf.len() {
+            let s = self.out_buf[i];
+            self.out_buf[i] = self.filter_dc(s);
+        }
+
         while self.out_buf.len() >= self.frame_samples {
             let frame: Vec<f32> = self.out_buf.drain(..self.frame_samples).collect();
             on_frame(frame);
         }
     }
 
-    /// Clear all buffered samples and reset fractional phase state.
+    /// Clear all buffered samples and reset fractional phase and DC-blocker state.
     pub fn reset(&mut self) {
         self.src_pos = 0.0;
         self.mono_buf.clear();
         self.out_buf.clear();
+        self.dc_initialized = false;
+        self.dc_prev_x = 0.0;
+        self.dc_prev_y = 0.0;
     }
 }
 

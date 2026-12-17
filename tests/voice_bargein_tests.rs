@@ -937,3 +937,91 @@ fn test_voice_speaker_speak_to_sink_aborts_on_vad_barge_in() {
         barge_in_elapsed
     );
 }
+
+#[test]
+fn test_pcm_resampler_removes_dc_offset_so_vad_detects_quiet_speech() {
+    use palito::audio::{VadDetector, VadEvent};
+
+    let mut resampler = PcmResampler::to_voice_16k(44_100, 2);
+    // Simulate a 27%-volume analog mic with a -0.24 ADC DC offset + 0.04-amplitude 440 Hz speech
+    // for 120 ms (5292 stereo frames @ 44.1 kHz -> 6 mono 20 ms frames @ 16 kHz).
+    let mut interleaved = Vec::with_capacity(5292 * 2);
+    for i in 0..5292 {
+        let t = i as f32 / 44_100.0;
+        let sample = -0.24 + 0.04 * (2.0 * PI * 440.0 * t).sin();
+        interleaved.push(sample);
+        interleaved.push(sample);
+    }
+
+    let mut frames = Vec::new();
+    resampler.push_interleaved(&interleaved, |frame| frames.push(frame));
+    assert!(frames.len() >= 5);
+
+    let last = frames.last().unwrap();
+    let mean = last.iter().sum::<f32>() / last.len() as f32;
+    assert!(
+        mean.abs() < 0.015,
+        "expected DC offset to be stripped near 0.0, got mean={mean}"
+    );
+
+    let mut vad = VadDetector::with_default_config();
+    let saw_speech_start = frames
+        .iter()
+        .any(|f| matches!(vad.process_frame(f), VadEvent::SpeechStart));
+    assert!(
+        saw_speech_start,
+        "VAD must detect quiet speech even when raw ADC input carries a -0.24 DC offset"
+    );
+}
+
+#[test]
+fn test_voice_controller_pads_short_utterance_to_whisper_30s_window() {
+    let stt_calls = Arc::new(AtomicUsize::new(0));
+    let last_pcm_len = Arc::new(AtomicUsize::new(0));
+    let manager = build_audio_manager(
+        "Open Google Chrome",
+        Arc::clone(&stt_calls),
+        Arc::clone(&last_pcm_len),
+        1,
+        0,
+    );
+    let stt = manager
+        .stt(Target::Role(RoleId::from("stt")))
+        .expect("resolve stt client");
+
+    let os = Arc::new(MockOsAdapter::with_frame(sample_frame()));
+    let seen_instructions = Arc::new(Mutex::new(Vec::new()));
+    let planner = Arc::new(RecordingPlanner::new(Arc::clone(&seen_instructions)));
+    let grounder = Arc::new(FixedGrounder(NormalizedCoord::new(500, 500).unwrap()));
+    let session = Arc::new(DiveSession::new(
+        os,
+        planner,
+        grounder,
+        DiveSessionConfig::default(),
+    ));
+
+    let mut voice_cfg = VoiceConfig::default();
+    voice_cfg.vad = VadConfig {
+        min_speech_frames: 2,
+        hangover_frames: 2,
+        ..VadConfig::default()
+    };
+    let mut controller = VoiceController::new(session, stt, None, voice_cfg);
+
+    let speech = speech_pcm_frame();
+    let silence = silence_pcm_frame();
+    controller.process_pcm_frame(&speech).unwrap();
+    controller.process_pcm_frame(&speech).unwrap();
+    controller.process_pcm_frame(&speech).unwrap();
+    controller.process_pcm_frame(&silence).unwrap();
+    let ev = controller.process_pcm_frame(&silence).unwrap();
+    assert!(matches!(ev, VoiceTurnEvent::TurnCompleted { .. }));
+
+    // OpenAI Whisper's encoder positional embeddings require a full 30-second (480,000 samples @ 16 kHz)
+    // zero-padded window; unpadded short clips cause Whisper to emit <|nospeech|> ("") immediately.
+    assert_eq!(
+        last_pcm_len.load(Ordering::SeqCst),
+        16_000 * 30,
+        "short utterances must be zero-padded to 30s (480,000 samples) for Whisper STT"
+    );
+}
