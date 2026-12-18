@@ -1565,3 +1565,17 @@ stt = "stt"
     assert_eq!(custom_kv.quant.as_deref(), Some("q8_0"));
     assert!(resolved.models[&ModelId::from("stt")].kv.is_none());
 }
+
+#[test]
+fn test_planner_prompt_distinguishes_open_already_visible_from_close_instructions() {
+    use palito_dive::agent::build_planner_request;
+
+    let frame = sample_frame();
+    let req = build_planner_request("Close the Google Chrome.", &frame, &[], false).unwrap();
+    let lower = req.prompt.to_ascii_lowercase();
+    assert!(
+        lower.contains("close") && lower.contains("alt+f4") && lower.contains("still visible"),
+        "planner prompt must instruct closing visible windows via X/Alt+F4 rather than returning done while still visible: {}",
+        req.prompt
+    );
+}

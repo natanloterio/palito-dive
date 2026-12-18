@@ -167,16 +167,11 @@ impl IslandSharedState {
         self.busy.store(busy, Ordering::SeqCst);
     }
 
-    /// Mark the start of an STT voice transcription pass. If an agent turn is currently
-    /// executing (`is_busy() == true`), immediately cancels the active turn's [`CancelFlag`]
-    /// so any in-flight VLM request yields the GPU scheduler to Whisper right away without
-    /// tripping the permanent OS kill switch. Returns `true` if a busy turn was preempted.
+    /// Mark the start of an STT voice transcription pass without prematurely cancelling an
+    /// active turn (so non-speech room/keyboard noise that Whisper transcribes as empty `""`
+    /// never aborts running work; actual spoken barge-in cancels immediately in `submit_command`).
     pub fn begin_voice_transcription(&self) -> bool {
         self.voice_transcribing.store(true, Ordering::Release);
-        if self.is_busy() {
-            self.cancel_flag().cancel();
-            return true;
-        }
         false
     }
 
