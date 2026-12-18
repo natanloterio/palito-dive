@@ -2854,3 +2854,355 @@ fn test_build_planner_request_with_state_injects_desktop_state_and_allows_minimi
         req.prompt
     );
 }
+
+#[test]
+fn test_close_minimized_app_blocks_spaced_and_aliased_close_shortcuts() {
+    use palito_dive::os::{DesktopStateSnapshot, DesktopWindowInfo, OsResult, WindowBounds};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    struct MinimizedChromeAliasOs {
+        chrome_running: AtomicBool,
+        chrome_minimized: AtomicBool,
+        terminal_killed: AtomicBool,
+        seq: AtomicUsize,
+        actions: Mutex<Vec<UiAction>>,
+        kill_switch: KillSwitchFlag,
+    }
+
+    impl OsAdapter for MinimizedChromeAliasOs {
+        fn capture_frame(&self) -> OsResult<CapturedFrame> {
+            let s = self.seq.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            let chrome_visible = self.chrome_running.load(Ordering::SeqCst)
+                && !self.chrome_minimized.load(Ordering::SeqCst);
+            let fill = if chrome_visible { 220u8 } else { 30u8 };
+            Ok(CapturedFrame {
+                width: 40,
+                height: 40,
+                rgba: vec![fill; 40 * 40 * 4],
+                region: RegionRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 40.0,
+                    height: 40.0,
+                    scale: 1.0,
+                },
+                sequence: s,
+            })
+        }
+
+        fn desktop_state(&self) -> Option<DesktopStateSnapshot> {
+            let chrome_running = self.chrome_running.load(Ordering::SeqCst);
+            let chrome_min = self.chrome_minimized.load(Ordering::SeqCst);
+            let mut running_apps = vec!["GNOME Terminal".to_string()];
+            let mut windows = vec![DesktopWindowInfo {
+                app_name: "GNOME Terminal".to_string(),
+                title: "loterio@workstation: ~".to_string(),
+                active: !chrome_running || chrome_min,
+                minimized: false,
+                showing: true,
+                bounds: Some(WindowBounds {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                }),
+                on_captured_region: true,
+            }];
+            if chrome_running {
+                running_apps.push("Google Chrome".to_string());
+                windows.push(DesktopWindowInfo {
+                    app_name: "Google Chrome".to_string(),
+                    title: "New Tab - Google Chrome".to_string(),
+                    active: !chrome_min,
+                    minimized: chrome_min,
+                    showing: !chrome_min,
+                    bounds: Some(WindowBounds {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    }),
+                    on_captured_region: !chrome_min,
+                });
+            }
+            Some(DesktopStateSnapshot {
+                running_apps,
+                windows,
+            })
+        }
+
+        fn inject_action(&self, action: &UiAction) -> OsResult<()> {
+            self.actions.lock().unwrap().push(action.clone());
+            match action {
+                UiAction::Click { coord, .. } => {
+                    if coord.v >= 950 {
+                        let was_min = self.chrome_minimized.load(Ordering::SeqCst);
+                        self.chrome_minimized.store(!was_min, Ordering::SeqCst);
+                    }
+                }
+                UiAction::KeyCombo { keys } => {
+                    let is_ctrl_q = keys.len() == 2
+                        && matches!(
+                            keys[0].to_ascii_lowercase().as_str(),
+                            "ctrl"
+                                | "control"
+                                | "ctrl_l"
+                                | "control_l"
+                                | "lctrl"
+                                | "ctrl_r"
+                                | "control_r"
+                                | "rctrl"
+                        )
+                        && keys[1].eq_ignore_ascii_case("q");
+                    let is_alt_f4 = keys.len() == 2
+                        && matches!(
+                            keys[0].to_ascii_lowercase().as_str(),
+                            "alt" | "alt_l" | "lalt" | "alt_r" | "ralt"
+                        )
+                        && keys[1].eq_ignore_ascii_case("f4");
+                    if is_ctrl_q || is_alt_f4 {
+                        if self.chrome_minimized.load(Ordering::SeqCst) {
+                            self.terminal_killed.store(true, Ordering::SeqCst);
+                        } else {
+                            self.chrome_running.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn flush_pending_input(&self) -> OsResult<()> {
+            Ok(())
+        }
+
+        fn kill_switch_flag(&self) -> KillSwitchFlag {
+            self.kill_switch.clone()
+        }
+    }
+
+    for shortcut in ["Control + Q", "Alt + F4"] {
+        let os = Arc::new(MinimizedChromeAliasOs {
+            chrome_running: AtomicBool::new(true),
+            chrome_minimized: AtomicBool::new(true),
+            terminal_killed: AtomicBool::new(false),
+            seq: AtomicUsize::new(0),
+            actions: Mutex::new(Vec::new()),
+            kill_switch: KillSwitchFlag::new(),
+        });
+        let planner = Arc::new(ScriptedPlanner::new(vec![
+            PlanStep {
+                thought: format!("Try {shortcut} while Terminal is active"),
+                target_desc: "active window".into(),
+                action: "key_press".into(),
+                text: Some(shortcut.into()),
+            },
+            PlanStep {
+                thought: "Click dock icon again".into(),
+                target_desc: "Google Chrome icon on the taskbar/dock".into(),
+                action: "click".into(),
+                text: None,
+            },
+            PlanStep {
+                thought: "Done".into(),
+                target_desc: "none".into(),
+                action: "done".into(),
+                text: None,
+            },
+        ]));
+        let grounder = Arc::new(ScriptedGrounder::new(vec![
+            NormalizedCoord::new(379, 985).unwrap(),
+            NormalizedCoord::new(379, 985).unwrap(),
+        ]));
+
+        let session = DiveSession::new(
+            os.clone(),
+            planner,
+            grounder,
+            DiveSessionConfig {
+                max_steps: 6,
+                record_dir: None,
+            },
+        );
+        let report = session.run_instruction("Close Google Chrome.").unwrap();
+
+        assert_eq!(report.stop_reason, SessionStopReason::Completed);
+        assert!(
+            !os.terminal_killed.load(Ordering::SeqCst),
+            "shortcut '{shortcut}' must be blocked while GNOME Terminal is active and Chrome is minimized"
+        );
+        assert!(
+            !os.chrome_running.load(Ordering::SeqCst),
+            "Google Chrome must be restored from dock and closed after blocking '{shortcut}'"
+        );
+    }
+}
+
+#[test]
+fn test_open_app_does_not_complete_prematurely_on_dock_preview_diff_or_done_when_desktop_state_present()
+{
+    use palito_dive::os::{DesktopStateSnapshot, DesktopWindowInfo, OsResult, WindowBounds};
+    use std::sync::atomic::AtomicBool;
+
+    struct DelayedOpenWithPreviewOs {
+        dock_clicks: AtomicUsize,
+        preview_shown: AtomicBool,
+        state_polls: AtomicUsize,
+        chrome_visible: AtomicBool,
+        seq: AtomicUsize,
+        kill_switch: KillSwitchFlag,
+    }
+
+    impl OsAdapter for DelayedOpenWithPreviewOs {
+        fn capture_frame(&self) -> OsResult<CapturedFrame> {
+            let s = self.seq.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            let mut rgba = vec![20u8; 100 * 10 * 4];
+            if self.chrome_visible.load(Ordering::SeqCst) {
+                rgba.fill(240u8);
+            } else if self.preview_shown.load(Ordering::SeqCst) {
+                // 20% pixel diff (200 / 1000 pixels) simulating a dock hover/preview popup
+                // (>= 0.15 visual threshold) before Chrome actually opens.
+                for px in rgba.iter_mut().take(200 * 4) {
+                    *px = 220;
+                }
+            }
+            Ok(CapturedFrame {
+                width: 100,
+                height: 10,
+                rgba,
+                region: RegionRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 10.0,
+                    scale: 1.0,
+                },
+                sequence: s,
+            })
+        }
+
+        fn desktop_state(&self) -> Option<DesktopStateSnapshot> {
+            let poll = self.state_polls.fetch_add(1, Ordering::SeqCst);
+            let mut running_apps = vec!["GNOME Terminal".to_string()];
+            let mut windows = vec![DesktopWindowInfo {
+                app_name: "GNOME Terminal".to_string(),
+                title: "loterio@workstation: ~".to_string(),
+                active: true,
+                minimized: false,
+                showing: true,
+                bounds: Some(WindowBounds {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                }),
+                on_captured_region: true,
+            }];
+            // Polls 0, 1, 2: Chrome not open yet. Poll 3+: Chrome is running & visible.
+            if poll >= 3 && self.dock_clicks.load(Ordering::SeqCst) >= 1 {
+                self.chrome_visible.store(true, Ordering::SeqCst);
+                windows[0].active = false;
+                running_apps.push("Google Chrome".to_string());
+                windows.push(DesktopWindowInfo {
+                    app_name: "Google Chrome".to_string(),
+                    title: "New Tab - Google Chrome".to_string(),
+                    active: true,
+                    minimized: false,
+                    showing: true,
+                    bounds: Some(WindowBounds {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    }),
+                    on_captured_region: true,
+                });
+            }
+            Some(DesktopStateSnapshot {
+                running_apps,
+                windows,
+            })
+        }
+
+        fn inject_action(&self, action: &UiAction) -> OsResult<()> {
+            if matches!(action, UiAction::Click { .. }) {
+                self.dock_clicks.fetch_add(1, Ordering::SeqCst);
+                self.preview_shown.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn flush_pending_input(&self) -> OsResult<()> {
+            Ok(())
+        }
+
+        fn kill_switch_flag(&self) -> KillSwitchFlag {
+            self.kill_switch.clone()
+        }
+    }
+
+    let os = Arc::new(DelayedOpenWithPreviewOs {
+        dock_clicks: AtomicUsize::new(0),
+        preview_shown: AtomicBool::new(false),
+        state_polls: AtomicUsize::new(0),
+        chrome_visible: AtomicBool::new(false),
+        seq: AtomicUsize::new(0),
+        kill_switch: KillSwitchFlag::new(),
+    });
+    let planner = Arc::new(ScriptedPlanner::new(vec![
+        // Step 0: premature "done" before any dock click -> rewritten to dock click.
+        PlanStep {
+            thought: "Chrome looks open".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+        // Step 1: 20% preview diff triggers dock_opened_window; planner retries dock click ->
+        // with desktop_state present, must convert to wait("250") instead of completing early.
+        PlanStep {
+            thought: "Click Chrome icon again".into(),
+            target_desc: "Google Chrome application icon on the taskbar/dock".into(),
+            action: "click".into(),
+            text: None,
+        },
+        // Step 2: premature "done" while desktop_state still shows Chrome not open ->
+        // must convert to wait("250") instead of completing early.
+        PlanStep {
+            thought: "Done".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+    let grounder = Arc::new(ScriptedGrounder::new(vec![
+        NormalizedCoord::new(379, 985).unwrap(),
+    ]));
+
+    let session = DiveSession::new(
+        os.clone(),
+        planner,
+        grounder,
+        DiveSessionConfig {
+            max_steps: 6,
+            record_dir: None,
+        },
+    );
+    let report = session.run_instruction("Open Google Chrome.").unwrap();
+
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert!(
+        os.chrome_visible.load(Ordering::SeqCst),
+        "OpenApp must not complete until desktop_state() shows Google Chrome running & visible"
+    );
+    assert_eq!(
+        os.dock_clicks.load(Ordering::SeqCst),
+        1,
+        "must click Chrome dock icon exactly once without double-clicking or completing prematurely"
+    );
+    assert_eq!(
+        report.steps_executed, 3,
+        "expected step 0 dock click, step 1 wait (preview diff), step 2 wait (premature done), then step 3 state-verified completion"
+    );
+}

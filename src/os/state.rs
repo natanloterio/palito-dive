@@ -529,11 +529,149 @@ fn should_skip_atspi_app(app_name: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn collect_atspi_app_windows(
+    bus_addr: &str,
+    app_bus: &str,
+    app_path: &str,
+    captured_region: RegionRect,
+    deadline: Instant,
+) -> Option<(String, Vec<DesktopWindowInfo>)> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let name_raw = run_gdbus_bounded(
+        &[
+            "call",
+            "--address",
+            bus_addr,
+            "--dest",
+            app_bus,
+            "--object-path",
+            app_path,
+            "--method",
+            "org.freedesktop.DBus.Properties.Get",
+            "org.a11y.atspi.Accessible",
+            "Name",
+        ],
+        deadline,
+    )?;
+
+    let app_name = parse_gdbus_quoted_string(&name_raw)?;
+    if should_skip_atspi_app(&app_name) {
+        return None;
+    }
+
+    let Some(win_children_raw) = run_gdbus_bounded(
+        &[
+            "call",
+            "--address",
+            bus_addr,
+            "--dest",
+            app_bus,
+            "--object-path",
+            app_path,
+            "--method",
+            "org.a11y.atspi.Accessible.GetChildren",
+        ],
+        deadline,
+    ) else {
+        return Some((app_name, Vec::new()));
+    };
+
+    let mut windows = Vec::new();
+    for (win_bus, win_path) in parse_atspi_child_refs(&win_children_raw) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let title = run_gdbus_bounded(
+            &[
+                "call",
+                "--address",
+                bus_addr,
+                "--dest",
+                &win_bus,
+                "--object-path",
+                &win_path,
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.a11y.atspi.Accessible",
+                "Name",
+            ],
+            deadline,
+        )
+        .and_then(|raw| parse_gdbus_quoted_string(&raw))
+        .unwrap_or_default();
+
+        let (active, minimized, showing) = run_gdbus_bounded(
+            &[
+                "call",
+                "--address",
+                bus_addr,
+                "--dest",
+                &win_bus,
+                "--object-path",
+                &win_path,
+                "--method",
+                "org.a11y.atspi.Accessible.GetState",
+            ],
+            deadline,
+        )
+        .and_then(|raw| parse_atspi_state_low_bits(&raw))
+        .map(parse_atspi_state_bits)
+        .unwrap_or((false, false, false));
+
+        let bounds = run_gdbus_bounded(
+            &[
+                "call",
+                "--address",
+                bus_addr,
+                "--dest",
+                &win_bus,
+                "--object-path",
+                &win_path,
+                "--method",
+                "org.a11y.atspi.Component.GetExtents",
+                "0",
+            ],
+            deadline,
+        )
+        .and_then(|raw| parse_atspi_extents(&raw));
+
+        let on_captured_region = if showing && !minimized {
+            match bounds {
+                Some(b) if b.width > 0 && b.height > 0 => {
+                    bounds_intersect_region(b, captured_region)
+                        || (captured_region.x == 0.0
+                            && captured_region.y == 0.0
+                            && b.x >= 0
+                            && b.x < captured_region.width as i32)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        windows.push(DesktopWindowInfo {
+            app_name: app_name.clone(),
+            title,
+            active,
+            minimized,
+            showing,
+            bounds,
+            on_captured_region,
+        });
+    }
+
+    Some((app_name, windows))
+}
+
+#[cfg(target_os = "linux")]
 fn collect_atspi_windows(
     captured_region: RegionRect,
     running_apps: &mut BTreeSet<String>,
 ) -> Vec<DesktopWindowInfo> {
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let deadline = Instant::now() + Duration::from_millis(400);
     let Some(bus_addr) = cached_atspi_bus_address(deadline) else {
         return Vec::new();
     };
@@ -558,137 +696,35 @@ fn collect_atspi_windows(
     let app_refs = parse_atspi_child_refs(&root_children_raw);
     let mut windows = Vec::new();
 
-    for (app_bus, app_path) in app_refs {
+    for batch in app_refs.chunks(8) {
         if Instant::now() >= deadline {
             break;
         }
-        let Some(name_raw) = run_gdbus_bounded(
-            &[
-                "call",
-                "--address",
-                bus_addr,
-                "--dest",
-                &app_bus,
-                "--object-path",
-                &app_path,
-                "--method",
-                "org.freedesktop.DBus.Properties.Get",
-                "org.a11y.atspi.Accessible",
-                "Name",
-            ],
-            deadline,
-        ) else {
-            continue;
-        };
-
-        let Some(app_name) = parse_gdbus_quoted_string(&name_raw) else {
-            continue;
-        };
-        if should_skip_atspi_app(&app_name) {
-            continue;
-        }
-
-        running_apps.insert(app_name.clone());
-
-        let Some(win_children_raw) = run_gdbus_bounded(
-            &[
-                "call",
-                "--address",
-                bus_addr,
-                "--dest",
-                &app_bus,
-                "--object-path",
-                &app_path,
-                "--method",
-                "org.a11y.atspi.Accessible.GetChildren",
-            ],
-            deadline,
-        ) else {
-            continue;
-        };
-
-        for (win_bus, win_path) in parse_atspi_child_refs(&win_children_raw) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let title = run_gdbus_bounded(
-                &[
-                    "call",
-                    "--address",
-                    bus_addr,
-                    "--dest",
-                    &win_bus,
-                    "--object-path",
-                    &win_path,
-                    "--method",
-                    "org.freedesktop.DBus.Properties.Get",
-                    "org.a11y.atspi.Accessible",
-                    "Name",
-                ],
-                deadline,
-            )
-            .and_then(|raw| parse_gdbus_quoted_string(&raw))
-            .unwrap_or_default();
-
-            let (active, minimized, showing) = run_gdbus_bounded(
-                &[
-                    "call",
-                    "--address",
-                    bus_addr,
-                    "--dest",
-                    &win_bus,
-                    "--object-path",
-                    &win_path,
-                    "--method",
-                    "org.a11y.atspi.Accessible.GetState",
-                ],
-                deadline,
-            )
-            .and_then(|raw| parse_atspi_state_low_bits(&raw))
-            .map(parse_atspi_state_bits)
-            .unwrap_or((false, false, false));
-
-            let bounds = run_gdbus_bounded(
-                &[
-                    "call",
-                    "--address",
-                    bus_addr,
-                    "--dest",
-                    &win_bus,
-                    "--object-path",
-                    &win_path,
-                    "--method",
-                    "org.a11y.atspi.Component.GetExtents",
-                    "0",
-                ],
-                deadline,
-            )
-            .and_then(|raw| parse_atspi_extents(&raw));
-
-            let on_captured_region = if showing && !minimized {
-                match bounds {
-                    Some(b) if b.width > 0 && b.height > 0 => {
-                        bounds_intersect_region(b, captured_region)
-                            || (captured_region.x == 0.0
-                                && captured_region.y == 0.0
-                                && b.x >= 0
-                                && b.x < captured_region.width as i32)
-                    }
-                    _ => false,
-                }
-            } else {
-                false
-            };
-
-            windows.push(DesktopWindowInfo {
-                app_name: app_name.clone(),
-                title,
-                active,
-                minimized,
-                showing,
-                bounds,
-                on_captured_region,
+        let batch_results: Vec<Option<(String, Vec<DesktopWindowInfo>)>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|(app_bus, app_path)| {
+                        scope.spawn(move || {
+                            collect_atspi_app_windows(
+                                bus_addr,
+                                app_bus,
+                                app_path,
+                                captured_region,
+                                deadline,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().ok().flatten())
+                    .collect()
             });
+
+        for (app_name, app_windows) in batch_results.into_iter().flatten() {
+            running_apps.insert(app_name);
+            windows.extend(app_windows);
         }
     }
 

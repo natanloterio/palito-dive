@@ -1442,16 +1442,47 @@ fn is_pure_close_app_instruction(instruction: &str) -> bool {
     is_single_clause_instruction(instruction) && is_close_window_instruction(instruction)
 }
 
+fn is_ctrl_q_shortcut(key_spec: &str) -> bool {
+    let tokens: Vec<String> = key_spec
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    tokens.len() == 2
+        && matches!(
+            tokens[0].as_str(),
+            "ctrl"
+                | "control"
+                | "ctrl_l"
+                | "control_l"
+                | "lctrl"
+                | "ctrl_r"
+                | "control_r"
+                | "rctrl"
+        )
+        && tokens[1] == "q"
+}
+
+fn is_alt_f4_shortcut(key_spec: &str) -> bool {
+    let tokens: Vec<String> = key_spec
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    tokens.len() == 2
+        && matches!(
+            tokens[0].as_str(),
+            "alt" | "alt_l" | "lalt" | "alt_r" | "ralt"
+        )
+        && tokens[1] == "f4"
+}
+
 fn is_window_close_shortcut_plan(plan: &PlanStep) -> bool {
     if !plan.action.trim().eq_ignore_ascii_case("key_press") {
         return false;
     }
-    let key = plan
-        .text
-        .as_deref()
-        .unwrap_or(&plan.target_desc)
-        .trim();
-    key.eq_ignore_ascii_case("alt+f4") || key.eq_ignore_ascii_case("ctrl+q")
+    let key = plan.text.as_deref().unwrap_or(&plan.target_desc);
+    is_alt_f4_shortcut(key) || is_ctrl_q_shortcut(key)
 }
 
 fn is_contextual_followup_instruction(instruction: &str) -> bool {
@@ -1919,16 +1950,12 @@ impl DiveSession {
                     }
                 } else {
                     let tried_ctrl_q = history.iter().any(|h| {
-                        h.action.eq_ignore_ascii_case("key_press")
-                            && h.text
-                                .as_deref()
-                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("ctrl+q"))
+                        h.action.trim().eq_ignore_ascii_case("key_press")
+                            && is_ctrl_q_shortcut(h.text.as_deref().unwrap_or(&h.target_desc))
                     });
                     let tried_alt_f4 = history.iter().any(|h| {
-                        h.action.eq_ignore_ascii_case("key_press")
-                            && h.text
-                                .as_deref()
-                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("alt+f4"))
+                        h.action.trim().eq_ignore_ascii_case("key_press")
+                            && is_alt_f4_shortcut(h.text.as_deref().unwrap_or(&h.target_desc))
                     });
                     let prev_was_dock_click = history.last().is_some_and(|h| {
                         is_click_action(&h.action) && is_launcher_or_dock_target(&h.target_desc)
@@ -1941,7 +1968,7 @@ impl DiveSession {
                     if should_escalate {
                         if !tried_ctrl_q {
                             dismiss_popup_before_close =
-                                !prev_was_dock_click && frame_diff >= 0.001;
+                                !history.is_empty() && !prev_was_dock_click && frame_diff >= 0.001;
                             consecutive_stuck_steps = 0;
                             plan.thought =
                                 "Escalate window close to Ctrl+Q while target app is active"
@@ -1950,7 +1977,7 @@ impl DiveSession {
                             plan.text = Some("Ctrl+Q".to_string());
                         } else if !tried_alt_f4 {
                             dismiss_popup_before_close =
-                                !prev_was_dock_click && frame_diff >= 0.001;
+                                !history.is_empty() && !prev_was_dock_click && frame_diff >= 0.001;
                             consecutive_stuck_steps = 0;
                             plan.thought =
                                 "Escalate window close to Alt+F4 after Ctrl+Q".to_string();
@@ -1990,16 +2017,12 @@ impl DiveSession {
                         || plan.action.trim().eq_ignore_ascii_case("key_press"))
                 {
                     let tried_alt_f4 = history.iter().any(|h| {
-                        h.action.eq_ignore_ascii_case("key_press")
-                            && h.text
-                                .as_deref()
-                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("alt+f4"))
+                        h.action.trim().eq_ignore_ascii_case("key_press")
+                            && is_alt_f4_shortcut(h.text.as_deref().unwrap_or(&h.target_desc))
                     });
                     let tried_ctrl_q = history.iter().any(|h| {
-                        h.action.eq_ignore_ascii_case("key_press")
-                            && h.text
-                                .as_deref()
-                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("ctrl+q"))
+                        h.action.trim().eq_ignore_ascii_case("key_press")
+                            && is_ctrl_q_shortcut(h.text.as_deref().unwrap_or(&h.target_desc))
                     });
 
                     if !tried_alt_f4 {
@@ -2042,14 +2065,42 @@ impl DiveSession {
 
             if plan.action.trim().eq_ignore_ascii_case("done") {
                 if let Some(ref snap) = desktop_state
-                    && matches!(strategy.intent, TaskIntent::CloseApp { .. })
                     && !is_goal_satisfied_by_state(&strategy, snap)
                 {
-                    plan.thought =
-                        "Target app is still running in desktop state; wait before re-checking"
-                            .to_string();
-                    plan.action = "wait".to_string();
-                    plan.text = Some("250".to_string());
+                    match strategy.intent {
+                        TaskIntent::CloseApp { .. } => {
+                            plan.thought =
+                                "Target app is still running in desktop state; wait before re-checking"
+                                    .to_string();
+                            plan.action = "wait".to_string();
+                            plan.text = Some("250".to_string());
+                        }
+                        TaskIntent::OpenApp { ref app_query } => {
+                            if history.is_empty() {
+                                plan.thought = format!(
+                                    "Target app '{app_query}' is not open in desktop state; click its dock/taskbar icon"
+                                );
+                                plan.target_desc =
+                                    format!("{app_query} application icon on the taskbar/dock");
+                                plan.action = "click".to_string();
+                                plan.text = None;
+                            } else {
+                                plan.thought = format!(
+                                    "Target app '{app_query}' is not yet open and visible in desktop state; wait before re-checking"
+                                );
+                                plan.action = "wait".to_string();
+                                plan.text = Some("250".to_string());
+                            }
+                        }
+                        _ => {
+                            return Ok(self.finish_report(
+                                SessionStopReason::Completed,
+                                history,
+                                trajectory_path,
+                                session_start,
+                            ));
+                        }
+                    }
                 } else {
                     return Ok(self.finish_report(
                         SessionStopReason::Completed,
@@ -2064,7 +2115,7 @@ impl DiveSession {
                 && is_click_action(&plan.action)
                 && is_launcher_or_dock_target(&plan.target_desc)
             {
-                if is_pure_open_app_instruction(instruction) {
+                if desktop_state.is_none() && is_pure_open_app_instruction(instruction) {
                     if self.debug {
                         eprintln!(
                             "[{}] [DEBUG] [step {step}] dock minimize guard: window already opened after dock click; completing instruction",
