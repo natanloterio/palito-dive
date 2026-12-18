@@ -472,7 +472,7 @@ fn cached_atspi_bus_address(deadline: Instant) -> Option<&'static str> {
                 ],
                 deadline,
             )?;
-            parse_gdbus_single_quoted_string(&output)
+            parse_gdbus_quoted_string(&output)
         })
         .as_deref()
 }
@@ -581,7 +581,7 @@ fn collect_atspi_windows(
             continue;
         };
 
-        let Some(app_name) = parse_gdbus_single_quoted_string(&name_raw) else {
+        let Some(app_name) = parse_gdbus_quoted_string(&name_raw) else {
             continue;
         };
         if should_skip_atspi_app(&app_name) {
@@ -627,7 +627,7 @@ fn collect_atspi_windows(
                 ],
                 deadline,
             )
-            .and_then(|raw| parse_gdbus_single_quoted_string(&raw))
+            .and_then(|raw| parse_gdbus_quoted_string(&raw))
             .unwrap_or_default();
 
             let (active, minimized, showing) = run_gdbus_bounded(
@@ -695,11 +695,15 @@ fn collect_atspi_windows(
     windows
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn parse_gdbus_single_quoted_string(output: &str) -> Option<String> {
-    let start = output.find('\'')? + 1;
+/// Parse a GLib GVariant quoted string from `gdbus call` output, supporting both
+/// single-quoted (`'...'`) and double-quoted (`"..."`, used by GLib when the string
+/// contains an apostrophe) literals with backslash escapes.
+pub fn parse_gdbus_quoted_string(output: &str) -> Option<String> {
+    let (quote_idx, quote) = output
+        .char_indices()
+        .find(|&(_, ch)| ch == '\'' || ch == '"')?;
     let mut result = String::new();
-    let mut chars = output[start..].chars();
+    let mut chars = output[quote_idx + quote.len_utf8()..].chars();
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => {
@@ -707,7 +711,7 @@ fn parse_gdbus_single_quoted_string(output: &str) -> Option<String> {
                     result.push(next);
                 }
             }
-            '\'' => return Some(result),
+            c if c == quote => return Some(result),
             other => result.push(other),
         }
     }
@@ -720,14 +724,14 @@ fn parse_atspi_child_refs(output: &str) -> Vec<(String, String)> {
     let mut rest = output;
     while let Some(open) = rest.find("('") {
         let after_open = &rest[open + 1..];
-        let Some(first) = parse_gdbus_single_quoted_string(after_open) else {
+        let Some(first) = parse_gdbus_quoted_string(after_open) else {
             break;
         };
         let Some(comma) = after_open.find(',') else {
             break;
         };
         let after_comma = &after_open[comma + 1..];
-        if let Some(second) = parse_gdbus_single_quoted_string(after_comma)
+        if let Some(second) = parse_gdbus_quoted_string(after_comma)
             && !first.is_empty()
             && second.starts_with('/')
         {
@@ -788,12 +792,20 @@ mod tests {
     #[test]
     fn gdbus_parsers_decode_atspi_responses() {
         assert_eq!(
-            parse_gdbus_single_quoted_string("('unix:path=/run/user/1000/at-spi/bus_0',)"),
+            parse_gdbus_quoted_string("('unix:path=/run/user/1000/at-spi/bus_0',)"),
             Some("unix:path=/run/user/1000/at-spi/bus_0".to_string())
         );
         assert_eq!(
-            parse_gdbus_single_quoted_string("(<'Google Chrome'>,)"),
+            parse_gdbus_quoted_string("(<'Google Chrome'>,)"),
             Some("Google Chrome".to_string())
+        );
+        assert_eq!(
+            parse_gdbus_quoted_string(r#"(<"What's New - Google Chrome">,)"#),
+            Some("What's New - Google Chrome".to_string())
+        );
+        assert_eq!(
+            parse_gdbus_quoted_string(r#"(<"Bob's & Alice's Tab">,)"#),
+            Some("Bob's & Alice's Tab".to_string())
         );
         assert_eq!(
             parse_atspi_child_refs(

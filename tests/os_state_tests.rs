@@ -113,3 +113,29 @@ fn test_snapshot_query_and_mock_os_adapter_desktop_state() {
     mock.set_desktop_state(Some(snap.clone()));
     assert_eq!(mock.desktop_state(), Some(snap));
 }
+
+#[test]
+fn test_gdbus_quoted_string_handles_single_and_double_quoted_gvariant_titles() {
+    use palito_dive::os::state::parse_gdbus_quoted_string;
+
+    assert_eq!(
+        parse_gdbus_quoted_string("('unix:path=/run/user/1000/at-spi/bus_0',)"),
+        Some("unix:path=/run/user/1000/at-spi/bus_0".to_string())
+    );
+    assert_eq!(
+        parse_gdbus_quoted_string("(<'Google Chrome'>,)"),
+        Some("Google Chrome".to_string())
+    );
+    assert_eq!(
+        parse_gdbus_quoted_string(r#"(<"What's New - Google Chrome">,)"#),
+        Some("What's New - Google Chrome".to_string())
+    );
+    assert_eq!(
+        parse_gdbus_quoted_string(r#"(<"Bob's & Alice's Tab">,)"#),
+        Some("Bob's & Alice's Tab".to_string())
+    );
+    assert_eq!(
+        parse_gdbus_quoted_string(r#"(<"He said \"Hi\" & it's fine">,)"#),
+        Some(r#"He said "Hi" & it's fine"#.to_string())
+    );
+}
