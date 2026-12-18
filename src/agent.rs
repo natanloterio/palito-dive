@@ -2115,13 +2115,15 @@ impl DiveSession {
                 }
             }
 
-            let target_app_still_not_running = match (&desktop_state, &strategy.intent) {
-                (Some(snap), TaskIntent::OpenApp { app_query }) => !snap.is_app_running(app_query),
-                _ => false,
+            let already_clicked_target_app_icon = match &strategy.intent {
+                TaskIntent::OpenApp { app_query } => history.iter().any(|h| {
+                    is_click_action(&h.action) && crate::os::app_names_match(&h.target_desc, app_query)
+                }),
+                _ => true,
             };
 
             if dock_opened_window
-                && !target_app_still_not_running
+                && already_clicked_target_app_icon
                 && is_click_action(&plan.action)
                 && is_launcher_or_dock_target(&plan.target_desc)
             {
