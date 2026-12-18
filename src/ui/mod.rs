@@ -389,6 +389,9 @@ pub fn run_floating_island_window(state: IslandSharedState) -> Result<(), String
             Ok(Box::new(FloatingIslandApp {
                 state,
                 input_text: String::new(),
+                escape_detector: crate::os::DoubleEscapeDetector::new(
+                    std::time::Duration::from_secs(1),
+                ),
             }))
         }),
     )
@@ -399,6 +402,7 @@ pub fn run_floating_island_window(state: IslandSharedState) -> Result<(), String
 struct FloatingIslandApp {
     state: IslandSharedState,
     input_text: String,
+    escape_detector: crate::os::DoubleEscapeDetector,
 }
 
 #[cfg(feature = "gui")]
@@ -445,6 +449,7 @@ impl eframe::App for FloatingIslandApp {
             .rounding(Rounding::same(30.0))
             .inner_margin(egui::Margin::symmetric(12.0, 8.0));
 
+        let mut input_focused = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
@@ -513,6 +518,7 @@ impl eframe::App for FloatingIslandApp {
                                     .hint_text("Type a command...")
                                     .desired_width(148.0),
                             );
+                            input_focused = input_resp.has_focus() || input_resp.lost_focus();
                             let enter_pressed = can_input
                                 && input_resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -681,5 +687,18 @@ impl eframe::App for FloatingIslandApp {
                     });
                 });
             });
+
+        if !input_focused && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self
+                .escape_detector
+                .record_key("Escape", std::time::Instant::now())
+            {
+                self.state.cancel_flag().cancel();
+                println!(
+                    "[{}] [palito-dive] task stopped via double-Escape",
+                    crate::log_ts()
+                );
+            }
+        }
     }
 }

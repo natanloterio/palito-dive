@@ -68,6 +68,7 @@ pub struct X11Adapter {
     latest_frame: Arc<Mutex<Option<CapturedFrame>>>,
     input_tracker: Mutex<WaylandInputTracker>,
     recorded_events: Mutex<Vec<XTestEventRecord>>,
+    overlay: X11Overlay,
     kill_switch: KillSwitchFlag,
 }
 
@@ -80,6 +81,7 @@ impl X11Adapter {
             latest_frame: Arc::new(Mutex::new(None)),
             input_tracker: Mutex::new(WaylandInputTracker::default()),
             recorded_events: Mutex::new(Vec::new()),
+            overlay: X11Overlay::new(region),
             kill_switch: KillSwitchFlag::new(),
         }
     }
@@ -121,6 +123,12 @@ impl X11Adapter {
 
     pub fn set_active_region(&self, region: RegionRect) {
         *self.region.lock().expect("x11 region lock poisoned") = region;
+        self.overlay.set_region(region);
+    }
+
+    /// Currently active overlay targets rendered via `UiAction::Annotate`.
+    pub fn active_overlay_targets(&self) -> Vec<OverlayTarget> {
+        self.overlay.active_targets()
     }
 
     /// Push a captured `MIT-SHM` frame into the latest-frame buffer.
@@ -227,6 +235,14 @@ impl OsAdapter for X11Adapter {
             }
             UiAction::Wait { millis } => {
                 std::thread::sleep(std::time::Duration::from_millis(*millis));
+                None
+            }
+            UiAction::Annotate { coord, label } => {
+                self.overlay.draw_target_circle(*coord, label.as_deref())?;
+                Some(map_normalized_to_x11_root(*coord, region))
+            }
+            UiAction::ClearOverlay => {
+                self.overlay.clear()?;
                 None
             }
         };

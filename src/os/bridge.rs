@@ -1,8 +1,8 @@
 use crate::os::{
-    CapturedFrame, KillSwitchFlag, MouseButton, NormalizedCoord, OsAdapter, OsError, OsResult,
-    RegionRect, UiAction, map_normalized_to_region,
+    CapturedFrame, HumanTakeoverState, KillSwitchFlag, MouseButton, NormalizedCoord, OsAdapter,
+    OsError, OsResult, RegionRect, UiAction, map_normalized_to_region,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -96,6 +96,22 @@ enum BridgeWireAction {
     Wait {
         millis: u64,
     },
+    Annotate {
+        x: f64,
+        y: f64,
+        label: Option<String>,
+    },
+    ClearOverlay,
+}
+
+/// Control events polled from the evaluation bridge via `{"op":"poll_events"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BridgeControlEvent {
+    SetMicMuted { muted: bool },
+    SubmitText { text: String },
+    DoubleEscape,
+    HumanActivity { duration_ms: u64 },
 }
 
 fn map_physical_pixel(coord: NormalizedCoord, region: RegionRect) -> (f64, f64) {
@@ -154,6 +170,15 @@ fn to_wire_action(action: &UiAction, region: RegionRect) -> BridgeWireAction {
         UiAction::KeyPress { key } => BridgeWireAction::KeyPress { key: key.clone() },
         UiAction::KeyCombo { keys } => BridgeWireAction::KeyCombo { keys: keys.clone() },
         UiAction::Wait { millis } => BridgeWireAction::Wait { millis: *millis },
+        UiAction::Annotate { coord, label } => {
+            let (x, y) = map_physical_pixel(*coord, region);
+            BridgeWireAction::Annotate {
+                x,
+                y,
+                label: label.clone(),
+            }
+        }
+        UiAction::ClearOverlay => BridgeWireAction::ClearOverlay,
     }
 }
 
@@ -187,6 +212,7 @@ fn parse_f64_field(resp: &Value, field: &str) -> Result<f64, String> {
 pub struct BridgeOsAdapter {
     conn: Mutex<BridgeConn>,
     kill_switch: KillSwitchFlag,
+    takeover: HumanTakeoverState,
 }
 
 impl BridgeOsAdapter {
@@ -224,7 +250,42 @@ impl BridgeOsAdapter {
         Ok(Self {
             conn: Mutex::new(conn),
             kill_switch: KillSwitchFlag::new(),
+            takeover: HumanTakeoverState::new(),
         })
+    }
+
+    /// Poll queued control events from the bridge (`{"op":"poll_events"}`).
+    ///
+    /// Tolerates legacy responses (`{"ok":true}` without `"events"`), returning `Ok(vec![])`.
+    /// Any `HumanActivity` event is applied immediately to this adapter's `HumanTakeoverState`.
+    pub fn poll_control_events(&self) -> OsResult<Vec<BridgeControlEvent>> {
+        if self.kill_switch.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| OsError::Backend("bridge connection mutex poisoned".to_string()))?;
+        let resp = conn
+            .send_request(&json!({ "op": "poll_events" }))
+            .map_err(OsError::Backend)?;
+        let Some(raw_events) = resp.get("events") else {
+            return Ok(Vec::new());
+        };
+        if raw_events.is_null() {
+            return Ok(Vec::new());
+        }
+        let events: Vec<BridgeControlEvent> =
+            serde_json::from_value(raw_events.clone()).map_err(|e| {
+                OsError::Backend(format!("invalid bridge control events payload: {e}"))
+            })?;
+        for ev in &events {
+            if let BridgeControlEvent::HumanActivity { duration_ms } = ev {
+                self.takeover
+                    .record_human_activity(Duration::from_millis(*duration_ms));
+            }
+        }
+        Ok(events)
     }
 }
 
@@ -317,5 +378,9 @@ impl OsAdapter for BridgeOsAdapter {
 
     fn kill_switch_flag(&self) -> KillSwitchFlag {
         self.kill_switch.clone()
+    }
+
+    fn human_takeover_active(&self) -> bool {
+        self.takeover.is_active()
     }
 }

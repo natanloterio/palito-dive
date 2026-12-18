@@ -4,7 +4,7 @@ pub mod wayland;
 pub mod windows;
 pub mod x11;
 
-pub use bridge::BridgeOsAdapter;
+pub use bridge::{BridgeControlEvent, BridgeOsAdapter};
 pub use macos::MacOsAdapter;
 pub use wayland::WaylandAdapter;
 pub use windows::WindowsAdapter;
@@ -13,6 +13,7 @@ pub use x11::X11Adapter;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Upper bound (inclusive) for normalized screen coordinates (`0..=1000`).
@@ -220,6 +221,97 @@ pub enum UiAction {
     Wait {
         millis: u64,
     },
+    Annotate {
+        coord: NormalizedCoord,
+        label: Option<String>,
+    },
+    ClearOverlay,
+}
+
+/// Thread-safe tracker for human pointer/keyboard takeover windows.
+///
+/// While active, the agent pauses before capturing frames or injecting actions
+/// and resumes automatically once the hold duration elapses or `clear()` is called.
+#[derive(Debug, Clone, Default)]
+pub struct HumanTakeoverState {
+    until: Arc<Mutex<Option<Instant>>>,
+}
+
+impl HumanTakeoverState {
+    pub fn new() -> Self {
+        Self {
+            until: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn record_human_activity(&self, hold: Duration) {
+        let new_until = Instant::now() + hold;
+        let mut guard = self
+            .until
+            .lock()
+            .expect("human takeover state lock poisoned");
+        *guard = Some(match *guard {
+            Some(prev) if prev > new_until => prev,
+            _ => new_until,
+        });
+    }
+
+    pub fn is_active(&self) -> bool {
+        let mut guard = self
+            .until
+            .lock()
+            .expect("human takeover state lock poisoned");
+        match *guard {
+            Some(deadline) if Instant::now() < deadline => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn clear(&self) {
+        *self
+            .until
+            .lock()
+            .expect("human takeover state lock poisoned") = None;
+    }
+}
+
+/// Detects two consecutive `Escape` keypresses within a configurable time window
+/// (e.g., `< 1s`) to cancel only the active agent task without terminating the session.
+#[derive(Debug, Clone)]
+pub struct DoubleEscapeDetector {
+    window: Duration,
+    last_escape: Option<Instant>,
+}
+
+impl DoubleEscapeDetector {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_escape: None,
+        }
+    }
+
+    pub fn record_key(&mut self, key: &str, now: Instant) -> bool {
+        let is_escape = matches!(key.trim().to_ascii_lowercase().as_str(), "esc" | "escape");
+        if !is_escape {
+            self.last_escape = None;
+            return false;
+        }
+        if let Some(prev) = self.last_escape
+            && now
+                .checked_duration_since(prev)
+                .is_some_and(|d| d <= self.window)
+        {
+            self.last_escape = None;
+            return true;
+        }
+        self.last_escape = Some(now);
+        false
+    }
 }
 
 /// Placeholder accessibility tree snapshot for future OS adapters (AT-SPI / AXUIElement).
@@ -253,6 +345,11 @@ pub trait OsAdapter: Send + Sync {
 
     /// Shared kill-switch flag wired to the Floating Island Kill Switch button.
     fn kill_switch_flag(&self) -> KillSwitchFlag;
+
+    /// Returns `true` while human pointer/keyboard takeover is active and the agent should pause.
+    fn human_takeover_active(&self) -> bool {
+        false
+    }
 }
 
 /// Headless in-memory `OsAdapter` for deterministic unit and integration tests.
@@ -262,6 +359,7 @@ pub struct MockOsAdapter {
     inject_error: Mutex<Option<OsError>>,
     flush_count: AtomicUsize,
     kill_switch: KillSwitchFlag,
+    takeover: HumanTakeoverState,
 }
 
 impl MockOsAdapter {
@@ -272,6 +370,7 @@ impl MockOsAdapter {
             inject_error: Mutex::new(None),
             flush_count: AtomicUsize::new(0),
             kill_switch: KillSwitchFlag::new(),
+            takeover: HumanTakeoverState::new(),
         }
     }
 
@@ -282,7 +381,12 @@ impl MockOsAdapter {
             inject_error: Mutex::new(None),
             flush_count: AtomicUsize::new(0),
             kill_switch: KillSwitchFlag::new(),
+            takeover: HumanTakeoverState::new(),
         }
+    }
+
+    pub fn human_takeover_state(&self) -> HumanTakeoverState {
+        self.takeover.clone()
     }
 
     pub fn set_frame(&self, frame: CapturedFrame) {
@@ -340,6 +444,10 @@ impl OsAdapter for MockOsAdapter {
 
     fn kill_switch_flag(&self) -> KillSwitchFlag {
         self.kill_switch.clone()
+    }
+
+    fn human_takeover_active(&self) -> bool {
+        self.takeover.is_active()
     }
 }
 

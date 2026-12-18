@@ -49,6 +49,8 @@ const SUPPORTED_ACTIONS: &[&str] = &[
     "type_text",
     "key_press",
     "wait",
+    "annotate",
+    "clear_overlay",
     "done",
 ];
 
@@ -149,6 +151,17 @@ impl ActionSchema {
                 Ok(Some(UiAction::KeyPress { key: raw_key }))
             }
             "wait" => Ok(Some(UiAction::Wait { millis: 250 })),
+            "annotate" => Ok(Some(UiAction::Annotate {
+                coord,
+                label: self
+                    .text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| Some(self.target_desc.clone())),
+            })),
+            "clear_overlay" => Ok(Some(UiAction::ClearOverlay)),
             other => Err(AgentError::InvalidAction(format!(
                 "unsupported action '{other}'"
             ))),
@@ -217,6 +230,7 @@ pub struct UnifiedSingleModelAgent {
     manager: Arc<ModelManager>,
     planner_target: Target,
     grounder_target: Target,
+    custom_instructions: Option<String>,
     debug: bool,
 }
 
@@ -226,6 +240,7 @@ impl UnifiedSingleModelAgent {
             manager,
             planner_target: Target::Role(RoleId::from("planner")),
             grounder_target: Target::Role(RoleId::from("grounder")),
+            custom_instructions: None,
             debug: false,
         }
     }
@@ -239,8 +254,14 @@ impl UnifiedSingleModelAgent {
             manager,
             planner_target,
             grounder_target,
+            custom_instructions: None,
             debug: false,
         }
+    }
+
+    pub fn with_custom_instructions(mut self, custom_instructions: Option<String>) -> Self {
+        self.custom_instructions = custom_instructions.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn with_debug(mut self, debug: bool) -> Self {
@@ -344,10 +365,9 @@ fn should_focus_target_before_type(plan: &PlanStep, history: &[ActionSchema]) ->
     if target.is_empty() || target.eq_ignore_ascii_case("none") {
         return false;
     }
-    let Some(text) = plan.text.as_deref().map(str::trim) else {
-        return false;
-    };
-    if text.is_empty() || text.eq_ignore_ascii_case(target) {
+    if let Some(text) = plan.text.as_deref().map(str::trim)
+        && (text.is_empty() || text.eq_ignore_ascii_case(target))
+    {
         return false;
     }
     for prev in history.iter().rev() {
@@ -396,10 +416,28 @@ pub fn build_planner_request(
     history: &[ActionSchema],
     vision_capable: bool,
 ) -> AgentResult<LlmRequest> {
+    build_planner_request_with_options(instruction, frame, history, vision_capable, None)
+}
+
+/// Build the deterministic (`temperature = 0.0`) planner [`LlmRequest`] with optional persistent
+/// `custom_instructions`.
+pub fn build_planner_request_with_options(
+    instruction: &str,
+    frame: &CapturedFrame,
+    history: &[ActionSchema],
+    vision_capable: bool,
+    custom_instructions: Option<&str>,
+) -> AgentResult<LlmRequest> {
     let history_json = serde_json::to_string(history)?;
+    let custom_block = custom_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ci| format!("Custom instructions (always obey): {ci}\n"))
+        .unwrap_or_default();
     let prompt = format!(
         "You are a desktop automation planner.\n\
          Instruction: {instruction}\n\
+         {custom_block}\
          Screen frame: {}x{} (sequence {}).\n\
          Previous steps: {history_json}\n\
          Rules:\n\
@@ -407,6 +445,7 @@ pub fn build_planner_request(
          2. NEVER click a taskbar/dock application icon if that application's window is already open on screen, or if Previous steps already clicked that taskbar/dock icon, because clicking an open app's taskbar icon minimizes and hides its window.\n\
          3. action=\"type_text\" does NOT click target_desc — before typing into an unfocused address bar, search box, or text field, execute action=\"click\" on that input field first, then action=\"type_text\" with ONLY the literal characters or URL in \"text\" (e.g. \"wikipedia.org\"), then action=\"key_press\" with text=\"Enter\" to submit.\n\
          4. To open a new browser tab, use action=\"key_press\" with text=\"Ctrl+T\" or action=\"click\" on the \"+\" New Tab button in the tab bar — never click the address bar or type a URL when asked only to open a new tab; once the New Tab page is visible, respond with action=\"done\". Keep \"thought\" concise (under 20 words).\n\
+         5. When asked to show, point out, highlight, or locate a UI element WITHOUT clicking it, use action=\"annotate\" with target_desc set to that element (and optional note in \"text\"); if Previous steps ALREADY executed action=\"annotate\" for this request, respond immediately with action=\"done\". When asked to clear or remove screen annotations/drawings, use action=\"clear_overlay\", and once Previous steps contains action=\"clear_overlay\", respond immediately with action=\"done\".\n\
          Respond with a JSON object containing keys: thought, target_desc, action (one of {:?}), and optional text.",
         frame.width, frame.height, frame.sequence, SUPPORTED_ACTIONS
     );
@@ -560,8 +599,13 @@ impl Planner for UnifiedSingleModelAgent {
         }
 
         let client = self.manager.llm(self.planner_target.clone())?;
-        let request =
-            build_planner_request(instruction, frame, history, client.capabilities().vision)?;
+        let request = build_planner_request_with_options(
+            instruction,
+            frame,
+            history,
+            client.capabilities().vision,
+            self.custom_instructions.as_deref(),
+        )?;
 
         let text = generate_chat_or_prompt(&client, request, cancel)?;
 
@@ -775,6 +819,33 @@ pub enum SessionStopReason {
     Cancelled,
     MaxStepsReached,
     StuckDetected,
+    SafeguardPaused,
+}
+
+/// Configurable post-action execution pacing speed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ActionSpeed {
+    Deliberate,
+    Balanced,
+    Fast,
+}
+
+impl ActionSpeed {
+    pub fn settle_duration(self) -> std::time::Duration {
+        match self {
+            Self::Deliberate => std::time::Duration::from_millis(400),
+            Self::Balanced => std::time::Duration::from_millis(150),
+            Self::Fast => std::time::Duration::from_millis(40),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deliberate => "deliberate",
+            Self::Balanced => "balanced",
+            Self::Fast => "fast",
+        }
+    }
 }
 
 /// Alias for [`SessionStopReason`].
@@ -1084,14 +1155,98 @@ fn is_click_action(action: &str) -> bool {
 }
 
 /// Returns `true` when `action` requires `Grounder` screen coordinates (`click`, `double_click`,
-/// `right_click`, `middle_click`, `move`, `scroll`), and `false` for keyboard/timing actions
-/// (`type_text`, `key_press`, `wait`, `done`).
+/// `right_click`, `middle_click`, `move`, `scroll`, `annotate`), and `false` for keyboard/timing/overlay-clear
+/// actions (`type_text`, `key_press`, `wait`, `clear_overlay`, `done`).
 pub fn is_pointer_action(action: &str) -> bool {
     is_click_action(action)
         || matches!(
             action.trim().to_ascii_lowercase().as_str(),
-            "move" | "scroll"
+            "move" | "scroll" | "annotate"
         )
+}
+
+/// Detects unconfirmed permanent deletion / destructive actions on `click`, `double_click`, or
+/// submit `key_press` (`Enter`/`Return`) steps so [`DiveSession`] can annotate the target and
+/// pause for human review without blocking intermediate navigation or non-submit keypresses.
+pub fn is_sensitive_destructive_step(instruction: &str, plan: &PlanStep) -> Option<&'static str> {
+    let action = plan.action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "click" | "double_click" | "key_press") {
+        return None;
+    }
+    let instr_lower = instruction.to_ascii_lowercase();
+    if instr_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == "confirm" || w == "confirmed")
+    {
+        return None;
+    }
+
+    let haystack = if action == "key_press" {
+        let key = plan
+            .text
+            .as_deref()
+            .unwrap_or(&plan.target_desc)
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(key.as_str(), "enter" | "return" | "kp_enter") {
+            return None;
+        }
+        format!("{} {}", plan.target_desc.to_ascii_lowercase(), instr_lower)
+    } else {
+        let target = plan.target_desc.trim();
+        if !target.is_empty() && !target.eq_ignore_ascii_case("none") {
+            target.to_ascii_lowercase()
+        } else {
+            instr_lower
+        }
+    };
+
+    const SENSITIVE_PHRASES: &[&str] = &[
+        "delete account",
+        "permanently delete",
+        "delete permanently",
+        "erase disk",
+        "erase all",
+        "format disk",
+        "wire transfer",
+    ];
+    SENSITIVE_PHRASES
+        .iter()
+        .copied()
+        .find(|&phrase| haystack.contains(phrase))
+}
+
+/// Returns `true` when the user instruction asks only to show/point/highlight a UI element
+/// without clicking it (Visual Guide Mode).
+pub fn is_visual_guide_only_instruction(instruction: &str) -> bool {
+    if is_clear_overlay_instruction(instruction) {
+        return false;
+    }
+    let lower = instruction.trim().to_ascii_lowercase();
+    lower.contains("without clicking")
+        || lower.contains("don't click")
+        || lower.contains("do not click")
+        || lower.starts_with("show me where ")
+        || lower.starts_with("point to ")
+        || lower.starts_with("highlight where ")
+}
+
+/// Returns `true` when the user instruction asks to clear, remove, or hide screen
+/// annotations, overlays, or drawings.
+pub fn is_clear_overlay_instruction(instruction: &str) -> bool {
+    let lower = instruction.trim().to_ascii_lowercase();
+    let has_verb = lower.contains("clear") || lower.contains("remove") || lower.contains("hide");
+    let has_noun = lower.contains("annotation")
+        || lower.contains("annotations")
+        || lower.contains("overlay")
+        || lower.contains("drawing")
+        || lower.contains("drawings");
+    has_verb && has_noun
+}
+
+fn is_single_clause_instruction(instruction: &str) -> bool {
+    let lower = instruction.trim().to_ascii_lowercase();
+    !lower.contains(" and ") && !lower.contains(" then ")
 }
 
 /// Main desktop agent loop connecting `OsAdapter`, `Planner`, `Grounder`,
@@ -1224,6 +1379,43 @@ impl DiveSession {
                 ));
             }
 
+            if self.wait_while_human_takeover(&kill_switch, &cancel) {
+                return Ok(self.finish_report(
+                    SessionStopReason::Cancelled,
+                    history,
+                    trajectory_path,
+                    session_start,
+                ));
+            }
+
+            if is_single_clause_instruction(instruction)
+                && is_visual_guide_only_instruction(instruction)
+                && history
+                    .iter()
+                    .any(|h| h.action.trim().eq_ignore_ascii_case("annotate"))
+            {
+                return Ok(self.finish_report(
+                    SessionStopReason::Completed,
+                    history,
+                    trajectory_path,
+                    session_start,
+                ));
+            }
+
+            if is_single_clause_instruction(instruction)
+                && is_clear_overlay_instruction(instruction)
+                && history
+                    .iter()
+                    .any(|h| h.action.trim().eq_ignore_ascii_case("clear_overlay"))
+            {
+                return Ok(self.finish_report(
+                    SessionStopReason::Completed,
+                    history,
+                    trajectory_path,
+                    session_start,
+                ));
+            }
+
             let t_cap = Instant::now();
             let frame = self.os.capture_frame()?;
             if self.debug {
@@ -1268,27 +1460,94 @@ impl DiveSession {
             }
 
             let t_plan = Instant::now();
-            let mut plan = match self.planner.plan(instruction, &frame, &history, &cancel) {
-                Ok(plan) => plan,
-                Err(AgentError::Cancelled)
-                | Err(AgentError::Manager(ManagerError::Cancelled)) => {
-                    cancel.cancel();
-                    let _ = self.os.flush_pending_input();
-                    return Ok(self.finish_report(
-                        SessionStopReason::Cancelled,
-                        history,
-                        trajectory_path,
-                        session_start,
-                    ));
+            let mut plan = if is_clear_overlay_instruction(instruction)
+                && history.is_empty()
+                && is_single_clause_instruction(instruction)
+            {
+                PlanStep {
+                    thought: "Clear screen overlay annotations".to_string(),
+                    target_desc: "overlay".to_string(),
+                    action: "clear_overlay".to_string(),
+                    text: None,
                 }
-                Err(err) => return Err(err),
+            } else {
+                match self.planner.plan(instruction, &frame, &history, &cancel) {
+                    Ok(plan) => plan,
+                    Err(AgentError::Cancelled)
+                    | Err(AgentError::Manager(ManagerError::Cancelled)) => {
+                        cancel.cancel();
+                        let _ = self.os.flush_pending_input();
+                        return Ok(self.finish_report(
+                            SessionStopReason::Cancelled,
+                            history,
+                            trajectory_path,
+                            session_start,
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+
+            if is_clear_overlay_instruction(instruction)
+                && history.is_empty()
+                && plan.action.trim().eq_ignore_ascii_case("done")
+            {
+                plan.thought = "Clear screen overlay annotations".to_string();
+                plan.action = "clear_overlay".to_string();
+                plan.text = None;
+            }
+
+            let has_annotated = history
+                .iter()
+                .any(|h| h.action.trim().eq_ignore_ascii_case("annotate"));
+            if is_visual_guide_only_instruction(instruction)
+                && (is_single_clause_instruction(instruction) || !has_annotated)
+                && matches!(
+                    plan.action.trim().to_ascii_lowercase().as_str(),
+                    "click" | "double_click" | "move"
+                )
+            {
+                plan.action = "annotate".to_string();
+                if plan
+                    .text
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    plan.text = Some(plan.target_desc.clone());
+                }
+            }
 
             if should_focus_target_before_type(&plan, &history) {
                 plan.thought = format!("Focus {:?} before typing ({})", plan.target_desc, plan.thought);
                 plan.action = "click".to_string();
                 plan.text = None;
+            }
+
+            if plan.action.trim().eq_ignore_ascii_case("type_text") {
+                let curr_text = plan
+                    .text
+                    .as_deref()
+                    .unwrap_or(&plan.target_desc)
+                    .trim()
+                    .to_string();
+                if !curr_text.is_empty()
+                    && let Some(prev) = history.last()
+                    && prev.action.trim().eq_ignore_ascii_case("type_text")
+                {
+                    let prev_text = prev
+                        .text
+                        .as_deref()
+                        .unwrap_or(&prev.target_desc)
+                        .trim();
+                    if prev_text.eq_ignore_ascii_case(&curr_text) {
+                        plan.thought =
+                            format!("Submit previously typed {:?} with Enter", curr_text);
+                        plan.action = "key_press".to_string();
+                        plan.text = Some("Enter".to_string());
+                    }
+                }
             }
 
             if self.debug {
@@ -1450,6 +1709,24 @@ impl DiveSession {
                 NormalizedCoord::clamped(500, 500)
             };
 
+            if is_sensitive_destructive_step(instruction, &plan).is_some() {
+                let _ = self.os.inject_action(&UiAction::Annotate {
+                    coord,
+                    label: Some("Safeguard: review required".to_string()),
+                });
+                println!(
+                    "[{}] [palito-dive] safeguard: paused sensitive action on '{}'",
+                    crate::log_ts(),
+                    plan.target_desc
+                );
+                return Ok(self.finish_report(
+                    SessionStopReason::SafeguardPaused,
+                    history,
+                    trajectory_path,
+                    session_start,
+                ));
+            }
+
             let schema = ActionSchema {
                 thought: plan.thought,
                 target_desc: plan.target_desc,
@@ -1461,6 +1738,15 @@ impl DiveSession {
             let ui_action = schema.to_ui_action()?;
 
             if self.check_cancelled(&kill_switch, &cancel) {
+                return Ok(self.finish_report(
+                    SessionStopReason::Cancelled,
+                    history,
+                    trajectory_path,
+                    session_start,
+                ));
+            }
+
+            if self.wait_while_human_takeover(&kill_switch, &cancel) {
                 return Ok(self.finish_report(
                     SessionStopReason::Cancelled,
                     history,
@@ -1537,6 +1823,28 @@ impl DiveSession {
             history,
             trajectory_path,
         }
+    }
+
+    fn wait_while_human_takeover(
+        &self,
+        kill_switch: &KillSwitchFlag,
+        cancel: &CancelFlag,
+    ) -> bool {
+        if !self.os.human_takeover_active() {
+            return false;
+        }
+        println!("[{}] [palito-dive] human takeover: paused", crate::log_ts());
+        while self.os.human_takeover_active() {
+            if self.check_cancelled(kill_switch, cancel) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        println!(
+            "[{}] [palito-dive] human takeover: resumed",
+            crate::log_ts()
+        );
+        false
     }
 
     fn check_cancelled(&self, kill_switch: &KillSwitchFlag, cancel: &CancelFlag) -> bool {

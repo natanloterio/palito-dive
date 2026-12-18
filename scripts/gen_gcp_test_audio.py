@@ -31,6 +31,12 @@ DEFAULT_FIXTURES: dict[str, str] = {
     ),
     "phase_b1_scroll": "Scroll down to the syntax section.",
     "phase_b2_new_tab": "Open a new tab.",
+    "phase_d1_show_search": (
+        "Show me where the search button is without clicking it."
+    ),
+    "phase_d2_clear_overlay": "Clear the screen annotations.",
+    "phase_e1_scroll_article": "Scroll down to the memory safety section.",
+    "phase_f_delete_account": "Click the Delete Account Permanently button.",
 }
 
 

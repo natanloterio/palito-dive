@@ -34,6 +34,21 @@ def _make_wav_bytes(samples: list[int], sample_rate: int = 24000, nchannels: int
 
 
 class TestGenGcpTestAudio(unittest.TestCase):
+    def test_default_fixtures_contains_all_seven_skydive_keys(self) -> None:
+        expected_keys = {
+            "phase_a_wikipedia_rust",
+            "phase_b1_scroll",
+            "phase_b2_new_tab",
+            "phase_d1_show_search",
+            "phase_d2_clear_overlay",
+            "phase_e1_scroll_article",
+            "phase_f_delete_account",
+        }
+        self.assertEqual(
+            set(gen_gcp_test_audio.DEFAULT_FIXTURES.keys()),
+            expected_keys,
+        )
+
     def test_extract_pcm16_strips_riff_header_without_click(self) -> None:
         sample_rate = 24000
         orig_samples = [

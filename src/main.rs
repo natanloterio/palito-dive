@@ -3,11 +3,12 @@ use palito::manager::{
     CancelFlag, HardwareProbe, Manifest, ModelManager, ResolvedManifest, RoleId, Target,
 };
 use palito_dive::agent::{
-    DiveSession, DiveSessionConfig, Grounder, SessionStopReason, UnifiedSingleModelAgent,
-    apply_default_dive_kv_caps,
+    ActionSpeed, DiveSession, DiveSessionConfig, Grounder, SessionStopReason,
+    UnifiedSingleModelAgent, apply_default_dive_kv_caps,
 };
 use palito_dive::doctor::run_doctor;
 use palito_dive::jepa::{JepaDecisionGrounder, SafetensorsVJepa2Encoder, VJepa2Config};
+use palito_dive::os::bridge::BridgeControlEvent;
 use palito_dive::os::wayland::{WaylandAdapter, WaylandSessionConfig};
 use palito_dive::os::{BridgeOsAdapter, OsAdapter, PlatformAdapterFactory};
 use palito_dive::ui::IslandSharedState;
@@ -79,6 +80,14 @@ struct Cli {
     /// Opt-in path to a trained V-JEPA 2 DecisionHead .safetensors file for bounded local 256x256 click refinement around the VLM's coarse target.
     #[arg(long, value_name = "PATH")]
     vjepa_refine: Option<PathBuf>,
+
+    /// Persistent custom instructions appended to every Planner prompt.
+    #[arg(long, value_name = "TEXT")]
+    custom_instructions: Option<String>,
+
+    /// Action execution pacing speed (deliberate=400ms, balanced=150ms, fast=40ms).
+    #[arg(long, value_enum, default_value_t = ActionSpeed::Balanced)]
+    action_speed: ActionSpeed,
 
     /// Emit detailed per-step agent reasoning, grounding, and OS action logs.
     #[arg(long)]
@@ -264,20 +273,40 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cli.mic_muted,
             grounder_desc,
         );
+        println!(
+            "[{}] [palito-dive] config: action_speed={}, custom_instructions={}",
+            palito_dive::log_ts(),
+            cli.action_speed.as_str(),
+            cli.custom_instructions
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty())
+        );
         println!("palito-dive: --live-demo-dry-run complete (no live portal or inference invoked).");
         return Ok(());
     }
 
     let tts_configured = resolved.roles.contains_key(&RoleId::from("tts"));
     let manager = ModelManager::from_manifest(resolved.clone())?;
-    let agent = Arc::new(UnifiedSingleModelAgent::new(Arc::clone(&manager)).with_debug(cli.debug));
+    let agent = Arc::new(
+        UnifiedSingleModelAgent::new(Arc::clone(&manager))
+            .with_custom_instructions(cli.custom_instructions.clone())
+            .with_debug(cli.debug),
+    );
 
-    let (os, adapter_desc): (Arc<dyn OsAdapter>, String) = match cli.eval_bridge.as_deref() {
-        Some(addr) => (
-            Arc::new(BridgeOsAdapter::connect(addr)?) as Arc<dyn OsAdapter>,
-            format!("eval-bridge ({addr})"),
-        ),
-        None => connect_wayland_adapter(WaylandSessionConfig::default())?,
+    let (os, bridge_adapter, adapter_desc): (
+        Arc<dyn OsAdapter>,
+        Option<Arc<BridgeOsAdapter>>,
+        String,
+    ) = match cli.eval_bridge.as_deref() {
+        Some(addr) => {
+            let bridge = Arc::new(BridgeOsAdapter::connect(addr)?);
+            let os_arc: Arc<dyn OsAdapter> = bridge.clone();
+            (os_arc, Some(bridge), format!("eval-bridge ({addr})"))
+        }
+        None => {
+            let (os_arc, desc) = connect_wayland_adapter(WaylandSessionConfig::default())?;
+            (os_arc, None, desc)
+        }
     };
     print_startup_banner(
         &adapter_desc,
@@ -285,6 +314,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         cli.voice,
         cli.mic_muted,
         grounder_desc,
+    );
+    println!(
+        "[{}] [palito-dive] config: action_speed={}, custom_instructions={}",
+        palito_dive::log_ts(),
+        cli.action_speed.as_str(),
+        cli.custom_instructions
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty())
     );
 
     let (grounder, use_two_pass_crop): (Arc<dyn Grounder>, bool) = match explicit_vjepa_grounder {
@@ -304,7 +341,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             record_dir: cli.record,
         },
     )
-    .with_post_action_settle(std::time::Duration::from_millis(150))
+    .with_post_action_settle(cli.action_speed.settle_duration())
     .with_debug(cli.debug);
     if let Some((refiner, _)) = vjepa_refiner {
         session = session.with_vjepa_refiner(refiner, 256, 10);
@@ -321,6 +358,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return run_interactive_session(
             manager,
             session,
+            bridge_adapter,
             cli.voice,
             cli.mic_muted,
             tts_configured,
@@ -411,6 +449,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 fn spoken_confirmation_for_stop_reason(reason: SessionStopReason) -> &'static str {
     match reason {
         SessionStopReason::Completed => "Done.",
+        SessionStopReason::SafeguardPaused => "Paused for review.",
         SessionStopReason::Cancelled
         | SessionStopReason::MaxStepsReached
         | SessionStopReason::StuckDetected => "Stopped.",
@@ -450,6 +489,7 @@ fn run_headless_interactive_wait(
 fn run_interactive_session(
     manager: Arc<ModelManager>,
     session: Arc<DiveSession>,
+    bridge_adapter: Option<Arc<BridgeOsAdapter>>,
     voice_enabled: bool,
     mic_muted: bool,
     tts_configured: bool,
@@ -470,6 +510,69 @@ fn run_interactive_session(
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     island.attach_command_sender(tx);
+
+    let bridge_poll_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bridge_poller = if let Some(bridge) = bridge_adapter {
+        let poll_island = island.clone();
+        let poll_kill = kill_switch.clone();
+        let stop_flag = Arc::clone(&bridge_poll_stop);
+        Some(
+            std::thread::Builder::new()
+                .name("palito-dive-bridge-events".to_string())
+                .spawn(move || {
+                    while !stop_flag.load(std::sync::atomic::Ordering::Acquire)
+                        && !poll_island.should_close()
+                        && !poll_kill.is_cancelled()
+                    {
+                        match bridge.poll_control_events() {
+                            Ok(events) => {
+                                for event in events {
+                                    match event {
+                                        BridgeControlEvent::SetMicMuted { muted } => {
+                                            poll_island.set_mic_muted(muted);
+                                            println!(
+                                                "[{}] [palito-dive] mic mute changed: muted={muted}",
+                                                palito_dive::log_ts()
+                                            );
+                                        }
+                                        BridgeControlEvent::SubmitText { text } => {
+                                            println!(
+                                                "[{}] [palito-dive] text command submitted: '{text}'",
+                                                palito_dive::log_ts()
+                                            );
+                                            poll_island.submit_command(text);
+                                        }
+                                        BridgeControlEvent::DoubleEscape => {
+                                            println!(
+                                                "[{}] [palito-dive] task stopped via double-Escape",
+                                                palito_dive::log_ts()
+                                            );
+                                            poll_island.cancel_flag().cancel();
+                                        }
+                                        BridgeControlEvent::HumanActivity { .. } => {}
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if !stop_flag.load(std::sync::atomic::Ordering::Acquire)
+                                    && !poll_island.should_close()
+                                    && !poll_kill.is_cancelled()
+                                {
+                                    eprintln!(
+                                        "[{}] [palito-dive] warning: bridge control event poller exited with error: {err}",
+                                        palito_dive::log_ts()
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                })?,
+        )
+    } else {
+        None
+    };
 
     #[cfg(not(feature = "mic"))]
     {
@@ -917,6 +1020,11 @@ fn run_interactive_session(
 
     #[cfg(feature = "mic")]
     mic_cancel.cancel();
+
+    bridge_poll_stop.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(poller) = bridge_poller {
+        let _ = poller.join();
+    }
 
     // Close the command channel so the worker thread exits cleanly once idle.
     island.clear_command_sender();

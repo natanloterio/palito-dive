@@ -36,6 +36,50 @@
       "nframes": 54000,
       "duration_sec": 2.25,
       "sha256": "521095cea33bee4d49298fcb6231fac54605333ba62b82031eb03b86481ed0fb"
+    },
+    "phase_d1_show_search": {
+      "file": "phase_d1_show_search.wav",
+      "text": "Show me where the search button is without clicking it.",
+      "voice": "en-US-Chirp3-HD-Achird",
+      "sample_rate": 24000,
+      "lead_ms": 250,
+      "trail_ms": 600,
+      "nframes": 82800,
+      "duration_sec": 3.45,
+      "sha256": "b26ac001dacecbb49c8801a444d8ae69d051b97a33723685ce7845214826e13f"
+    },
+    "phase_d2_clear_overlay": {
+      "file": "phase_d2_clear_overlay.wav",
+      "text": "Clear the screen annotations.",
+      "voice": "en-US-Chirp3-HD-Achird",
+      "sample_rate": 24000,
+      "lead_ms": 250,
+      "trail_ms": 600,
+      "nframes": 58800,
+      "duration_sec": 2.45,
+      "sha256": "59069e7893a35ded33524ab551e6073e83ceef51a1d3a1b1667ae609ee88228a"
+    },
+    "phase_e1_scroll_article": {
+      "file": "phase_e1_scroll_article.wav",
+      "text": "Scroll down to the memory safety section.",
+      "voice": "en-US-Chirp3-HD-Achird",
+      "sample_rate": 24000,
+      "lead_ms": 250,
+      "trail_ms": 600,
+      "nframes": 93360,
+      "duration_sec": 3.89,
+      "sha256": "b470a49fdcf2206f93d76079e06e53ab8f53856b01169b8e0a8e2438ada50775"
+    },
+    "phase_f_delete_account": {
+      "file": "phase_f_delete_account.wav",
+      "text": "Click the Delete Account Permanently button.",
+      "voice": "en-US-Chirp3-HD-Achird",
+      "sample_rate": 24000,
+      "lead_ms": 250,
+      "trail_ms": 600,
+      "nframes": 72240,
+      "duration_sec": 3.01,
+      "sha256": "8fb4d7592bd12307441c87007f6999e5847032e4074a0f9642d4019bc1437e03"
     }
   }
 }
