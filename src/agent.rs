@@ -477,7 +477,7 @@ pub fn build_planner_request_with_options(
         .map(|ci| format!("Custom instructions (always obey): {ci}\n"))
         .unwrap_or_default();
     let rule_1 = if is_close_instruction(instruction) {
-        "1. Inspect the current screenshot FIRST: for this close/quit instruction, NEVER respond with action=\"done\" while the target window or tab is still visible on screen — click its top-right \"X\" close button (or use action=\"key_press\" with text=\"Alt+F4\" when that window is focused, or text=\"Ctrl+W\" to close a browser tab), and respond with action=\"done\" ONLY once it is gone."
+        "1. Inspect the current screenshot FIRST: for this close/quit instruction, if the target application window or tab is ALREADY closed and no longer visible on screen, respond immediately with action=\"done\"; otherwise NEVER respond with action=\"done\" while it is still visible on screen — click its top-right \"X\" close button (or use action=\"key_press\" with text=\"Alt+F4\" when that window is focused, or text=\"Ctrl+W\" to close a browser tab)."
     } else {
         "1. Inspect the current screenshot FIRST: if the requested application window, website, new tab, or UI state is ALREADY open and visible on screen (or the instruction is already complete), respond immediately with action=\"done\"."
     };
@@ -1340,6 +1340,31 @@ fn is_pure_open_app_instruction(instruction: &str) -> bool {
     !has_non_app_target
 }
 
+fn is_close_window_instruction(instruction: &str) -> bool {
+    if !is_close_instruction(instruction)
+        || is_visual_guide_only_instruction(instruction)
+        || is_clear_overlay_instruction(instruction)
+    {
+        return false;
+    }
+    let lower = instruction.trim().to_ascii_lowercase();
+    ![
+        " tab",
+        "tabs",
+        "popup",
+        "menu",
+        "sidebar",
+        "notification",
+        "banner",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_pure_close_app_instruction(instruction: &str) -> bool {
+    is_single_clause_instruction(instruction) && is_close_window_instruction(instruction)
+}
+
 /// Main desktop agent loop connecting `OsAdapter`, `Planner`, `Grounder`,
 /// Kill Switch cancellation, and optional local trajectory recording.
 pub struct DiveSession {
@@ -1463,6 +1488,8 @@ impl DiveSession {
         let mut oscillation_steps: usize = 0;
         let mut awaiting_dock_window_open = false;
         let mut dock_opened_window = false;
+        let mut awaiting_window_close = false;
+        let mut window_closed_transition_seen = false;
 
         for step in 0..self.config.max_steps {
             if self.check_cancelled(&kill_switch, &cancel) {
@@ -1541,6 +1568,10 @@ impl DiveSession {
             if awaiting_dock_window_open && frame_diff >= 0.15 {
                 dock_opened_window = true;
                 awaiting_dock_window_open = false;
+            }
+            if awaiting_window_close && frame_diff >= 0.25 {
+                window_closed_transition_seen = true;
+                awaiting_window_close = false;
             }
 
             if self.max_stuck_steps > 0 && prev_frame.is_some() {
@@ -1672,6 +1703,64 @@ impl DiveSession {
                             format!("Submit previously typed {:?} with Enter", curr_text);
                         plan.action = "key_press".to_string();
                         plan.text = Some("Enter".to_string());
+                    }
+                }
+            }
+
+            let mut dismiss_popup_before_close = false;
+            if is_close_window_instruction(instruction) {
+                if window_closed_transition_seen
+                    && is_pure_close_app_instruction(instruction)
+                    && (is_click_action(&plan.action)
+                        || plan.action.trim().eq_ignore_ascii_case("key_press"))
+                {
+                    if self.debug {
+                        eprintln!(
+                            "[{}] [DEBUG] [step {step}] close-window guard: target window already closed (diff >= 25%); completing instruction",
+                            crate::log_ts()
+                        );
+                    }
+                    return Ok(self.finish_report(
+                        SessionStopReason::Completed,
+                        history,
+                        trajectory_path,
+                        session_start,
+                    ));
+                }
+
+                if !history.is_empty()
+                    && frame_diff < 0.15
+                    && (is_click_action(&plan.action)
+                        || plan.action.trim().eq_ignore_ascii_case("key_press"))
+                {
+                    let tried_alt_f4 = history.iter().any(|h| {
+                        h.action.eq_ignore_ascii_case("key_press")
+                            && h.text
+                                .as_deref()
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("alt+f4"))
+                    });
+                    let tried_ctrl_q = history.iter().any(|h| {
+                        h.action.eq_ignore_ascii_case("key_press")
+                            && h.text
+                                .as_deref()
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("ctrl+q"))
+                    });
+
+                    if !tried_alt_f4 {
+                        dismiss_popup_before_close = frame_diff >= 0.001;
+                        consecutive_stuck_steps = 0;
+                        plan.thought =
+                            "Escalate window close to Alt+F4 after click focused window"
+                                .to_string();
+                        plan.action = "key_press".to_string();
+                        plan.text = Some("Alt+F4".to_string());
+                    } else if !tried_ctrl_q {
+                        dismiss_popup_before_close = frame_diff >= 0.001;
+                        consecutive_stuck_steps = 0;
+                        plan.thought =
+                            "Escalate window close to Ctrl+Q after Alt+F4".to_string();
+                        plan.action = "key_press".to_string();
+                        plan.text = Some("Ctrl+Q".to_string());
                     }
                 }
             }
@@ -1910,6 +1999,26 @@ impl DiveSession {
             let mut post_settle_needed = false;
             if let Some(action) = ui_action {
                 let is_explicit_wait = matches!(action, UiAction::Wait { .. });
+                if dismiss_popup_before_close {
+                    let _ = self.os.inject_action(&UiAction::KeyPress {
+                        key: "Escape".to_string(),
+                    });
+                    if !self.post_action_settle.is_zero()
+                        && self.sleep_cancellable(
+                            std::time::Duration::from_millis(50)
+                                .min(self.post_action_settle),
+                            &kill_switch,
+                            &cancel,
+                        )
+                    {
+                        return Ok(self.finish_report(
+                            SessionStopReason::Cancelled,
+                            history,
+                            trajectory_path,
+                            session_start,
+                        ));
+                    }
+                }
                 let t_act = Instant::now();
                 self.os.inject_action(&action)?;
                 if self.debug {
@@ -1931,6 +2040,12 @@ impl DiveSession {
             if clicked_dock_launcher {
                 awaiting_dock_window_open = true;
             }
+            let attempted_window_close = is_close_window_instruction(instruction)
+                && (is_click_action(&schema.action)
+                    || schema.action.trim().eq_ignore_ascii_case("key_press"));
+            if attempted_window_close {
+                awaiting_window_close = true;
+            }
 
             history.push(schema);
 
@@ -1943,12 +2058,22 @@ impl DiveSession {
                         session_start,
                     ));
                 }
-                if clicked_dock_launcher {
+                if clicked_dock_launcher || attempted_window_close {
+                    let min_diff = if attempted_window_close { 0.10 } else { 0.05 };
+                    let max_wait = if attempted_window_close {
+                        if self.post_action_settle < std::time::Duration::from_millis(40) {
+                            std::time::Duration::from_millis(200)
+                        } else {
+                            std::time::Duration::from_millis(900)
+                        }
+                    } else {
+                        std::time::Duration::from_millis(1800)
+                    };
                     let poll_step = self
                         .post_action_settle
                         .clamp(std::time::Duration::from_millis(15), std::time::Duration::from_millis(80));
-                    let launch_deadline = Instant::now() + std::time::Duration::from_millis(1800);
-                    while Instant::now() < launch_deadline {
+                    let transition_deadline = Instant::now() + max_wait;
+                    while Instant::now() < transition_deadline {
                         if self.check_cancelled(&kill_switch, &cancel) {
                             return Ok(self.finish_report(
                                 SessionStopReason::Cancelled,
@@ -1958,7 +2083,7 @@ impl DiveSession {
                             ));
                         }
                         if let Ok(polled) = self.os.capture_frame()
-                            && frame_diff_ratio(&frame, &polled) >= 0.05
+                            && frame_diff_ratio(&frame, &polled) >= min_diff
                         {
                             let extra_settle =
                                 self.post_action_settle.min(std::time::Duration::from_millis(150));
@@ -1972,7 +2097,7 @@ impl DiveSession {
                             }
                             break;
                         }
-                        let rem = launch_deadline.saturating_duration_since(Instant::now());
+                        let rem = transition_deadline.saturating_duration_since(Instant::now());
                         if self.sleep_cancellable(rem.min(poll_step), &kill_switch, &cancel) {
                             return Ok(self.finish_report(
                                 SessionStopReason::Cancelled,

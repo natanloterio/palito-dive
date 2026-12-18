@@ -414,6 +414,9 @@ impl eframe::App for FloatingIslandApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        if self.state.is_busy() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
 
         let snap = self.state.snapshot();
         let muted = self.state.is_mic_muted();
