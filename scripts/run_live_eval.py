@@ -3039,13 +3039,13 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 playback_windows.append(audio.play_wav(wav_phase_5_scroll))
                 p5_trigger = _wait_for_any_log_substring(
                     line_queue,
-                    ["voice transcript (", "voice transcript:"],
+                    ["VAD: speech ended", "voice transcript ("],
                     timeout=20.0,
                     proc=proc,
                 )
                 if p5_trigger is not None:
                     bridge_server.enqueue_control_event(
-                        {"type": "human_activity", "duration_ms": 600}
+                        {"type": "human_activity", "duration_ms": 1500}
                     )
                     resumed_line = _wait_for_log_substring(
                         line_queue,
