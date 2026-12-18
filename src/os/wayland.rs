@@ -12,10 +12,12 @@
 
 use crate::os::{
     AccessibilityTree, CapturedFrame, KillSwitchFlag, MouseButton, NoopOverlay, OsAdapter, OsError,
-    OsResult, OverlayRenderer, RegionRect, UiAction,
+    OsResult, OverlayRenderer, OverlayTarget, RegionRect, UiAction,
 };
+#[cfg(not(feature = "wayland"))]
+use crate::os::MockOverlayRenderer;
 #[cfg(feature = "wayland")]
-use crate::os::{NormalizedCoord, OverlayTarget, map_normalized_to_region};
+use crate::os::{NormalizedCoord, map_normalized_to_region};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -447,6 +449,10 @@ pub struct WaylandAdapter {
     region: Arc<Mutex<RegionRect>>,
     frame_slot: Arc<PipeWireFrameSlot>,
     input_tracker: Mutex<WaylandInputTracker>,
+    #[cfg(feature = "wayland")]
+    overlay: LayerShellOverlay,
+    #[cfg(not(feature = "wayland"))]
+    overlay: MockOverlayRenderer,
     kill_switch: KillSwitchFlag,
     island: FloatingIslandHandle,
     #[cfg(all(feature = "wayland", target_os = "linux"))]
@@ -493,6 +499,10 @@ impl WaylandAdapter {
             region: Arc::new(Mutex::new(region)),
             frame_slot: Arc::new(PipeWireFrameSlot::new()),
             input_tracker: Mutex::new(WaylandInputTracker::default()),
+            #[cfg(feature = "wayland")]
+            overlay: LayerShellOverlay::new(region),
+            #[cfg(not(feature = "wayland"))]
+            overlay: MockOverlayRenderer::new(),
             kill_switch,
             island,
             #[cfg(all(feature = "wayland", target_os = "linux"))]
@@ -512,6 +522,13 @@ impl WaylandAdapter {
     /// Update the active `ei_region` rectangle (e.g. when compositor layout changes).
     pub fn set_active_region(&self, region: RegionRect) {
         *self.region.lock().expect("wayland region lock poisoned") = region;
+        #[cfg(feature = "wayland")]
+        self.overlay.set_region(region);
+    }
+
+    /// Currently active overlay targets rendered via `UiAction::Annotate`.
+    pub fn active_overlay_targets(&self) -> Vec<OverlayTarget> {
+        self.overlay.active_targets()
     }
 
     /// Access the Floating Island handle (for status updates or Kill Switch UI integration).
@@ -571,6 +588,7 @@ impl WaylandAdapter {
             region,
             frame_slot,
             input_tracker: Mutex::new(WaylandInputTracker::default()),
+            overlay: LayerShellOverlay::new(region_rect),
             kill_switch,
             island,
             live_portal: Some(Mutex::new(portal_handle)),
@@ -793,7 +811,10 @@ impl WaylandAdapter {
                 std::thread::sleep(Duration::from_millis(*millis));
                 Ok(())
             }
-            UiAction::Annotate { .. } | UiAction::ClearOverlay => Ok(()),
+            UiAction::Annotate { coord, label } => {
+                self.overlay.draw_target_circle(*coord, label.as_deref())
+            }
+            UiAction::ClearOverlay => self.overlay.clear(),
         }
     }
 }
@@ -1325,7 +1346,10 @@ impl OsAdapter for WaylandAdapter {
                 std::thread::sleep(Duration::from_millis(*millis));
                 Ok(())
             }
-            UiAction::Annotate { .. } | UiAction::ClearOverlay => Ok(()),
+            UiAction::Annotate { coord, label } => {
+                self.overlay.draw_target_circle(*coord, label.as_deref())
+            }
+            UiAction::ClearOverlay => self.overlay.clear(),
         };
         if res.is_ok() {
             self.frame_slot.mark_input_injected_after(pre_seq);

@@ -553,7 +553,18 @@ fn run_interactive_session(
                                     }
                                 }
                             }
-                            Err(_) => break,
+                            Err(err) => {
+                                if !stop_flag.load(std::sync::atomic::Ordering::Acquire)
+                                    && !poll_island.should_close()
+                                    && !poll_kill.is_cancelled()
+                                {
+                                    eprintln!(
+                                        "[{}] [palito-dive] warning: bridge control event poller exited with error: {err}",
+                                        palito_dive::log_ts()
+                                    );
+                                }
+                                break;
+                            }
                         }
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }

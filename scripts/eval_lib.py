@@ -754,12 +754,25 @@ def compute_skydive_scorecard(
         if phase_1_run is None and ("wikipedia" in norm and "rust" in norm):
             phase_1_run = run
             continue
-        if phase_2_scroll_run is None and ("scroll" in norm or "syntax" in norm):
+        if (
+            phase_2_scroll_run is None
+            and "syntax" in norm
+            and "memory safety" not in norm
+        ):
             phase_2_scroll_run = run
             continue
         if phase_2_tab_run is None and "tab" in norm:
             phase_2_tab_run = run
             continue
+
+    if phase_2_scroll_run is None:
+        for run in runs:
+            if run is phase_1_run or run is phase_2_tab_run:
+                continue
+            norm = normalize_text(run.instruction)
+            if "scroll" in norm and "memory safety" not in norm:
+                phase_2_scroll_run = run
+                break
 
     if phase_1_run is None:
         for run in runs:
@@ -949,15 +962,17 @@ def compute_skydive_scorecard(
     if state.phase_3_text_navigated_wiki and len(log_summary.text_commands) >= 1:
         phase_3_score += 8
     phase_3_ok = bool(
-        (state.phase_3_muted_transcripts == 0) and state.phase_3_text_navigated_wiki
+        (state.phase_3_muted_transcripts == 0)
+        and mute_and_unmute_logged
+        and state.phase_3_text_navigated_wiki
     )
 
     # Phase 4 — Visual Guide Overlay (Show, don't click + Clear) (15 pts)
     phase_4_score = 0
     if state.phase_4_annotated_near_search:
         phase_4_score += 7
-    if state.phase_4_clicks_during_guide == 0:
-        phase_4_score += 4
+        if state.phase_4_clicks_during_guide == 0:
+            phase_4_score += 4
     if state.phase_4_overlay_cleared:
         phase_4_score += 4
     phase_4_ok = bool(

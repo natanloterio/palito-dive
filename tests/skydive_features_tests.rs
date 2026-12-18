@@ -339,6 +339,11 @@ fn sensitive_destructive_button_triggers_safeguard_pause_without_clicking() {
         "unconfirmed destructive click must trigger safeguard"
     );
     assert!(
+        is_sensitive_destructive_step("Unconfirmed: delete my account", &destructive_plan)
+            .is_some(),
+        "'unconfirmed' must never bypass destructive safeguard"
+    );
+    assert!(
         is_sensitive_destructive_step("Confirmed: delete my account", &destructive_plan).is_none(),
         "explicitly confirmed instruction must bypass safeguard"
     );
@@ -709,7 +714,7 @@ fn clear_overlay_instruction_converts_premature_done_and_completes_immediately()
     assert!(!is_clear_overlay_instruction("Open settings"));
 
     // Multi-clause instruction (contains " and ") goes through Planner; premature "done" on empty
-    // history must be converted to UiAction::ClearOverlay, then complete without a second Planner call.
+    // history must be converted to UiAction::ClearOverlay, then allow Planner to emit "done".
     let os_multi = Arc::new(MockOsAdapter::with_frame(test_frame(1)));
     let planner_multi = Arc::new(SequencePlanner::new(vec![
         PlanStep {
@@ -719,7 +724,7 @@ fn clear_overlay_instruction_converts_premature_done_and_completes_immediately()
             text: None,
         },
         PlanStep {
-            thought: "Should not be called".into(),
+            thought: "Finished".into(),
             target_desc: "none".into(),
             action: "done".into(),
             text: None,
@@ -744,7 +749,7 @@ fn clear_overlay_instruction_converts_premature_done_and_completes_immediately()
 
     assert_eq!(report_multi.stop_reason, SessionStopReason::Completed);
     assert_eq!(report_multi.steps_executed, 1);
-    assert_eq!(planner_multi.calls(), 1);
+    assert_eq!(planner_multi.calls(), 2);
     assert_eq!(grounder_multi.calls(), 0);
     assert_eq!(os_multi.recorded_actions(), vec![UiAction::ClearOverlay]);
 
@@ -776,4 +781,106 @@ fn clear_overlay_instruction_converts_premature_done_and_completes_immediately()
     assert_eq!(report_single.steps_executed, 1);
     assert_eq!(grounder_single.calls(), 0);
     assert_eq!(os_single.recorded_actions(), vec![UiAction::ClearOverlay]);
+}
+
+#[test]
+fn multi_clause_clear_overlay_continues_to_follow_up_click_before_done() {
+    let os = Arc::new(MockOsAdapter::with_frame(test_frame(1)));
+    let planner = Arc::new(SequencePlanner::new(vec![
+        PlanStep {
+            thought: "Clear screen annotations first".into(),
+            target_desc: "overlay".into(),
+            action: "clear_overlay".into(),
+            text: None,
+        },
+        PlanStep {
+            thought: "Now click settings".into(),
+            target_desc: "Settings button".into(),
+            action: "click".into(),
+            text: None,
+        },
+        PlanStep {
+            thought: "Completed both clauses".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+    let grounder = Arc::new(CountingGrounder::new(820, 120));
+
+    let session = DiveSession::new(
+        os.clone(),
+        planner.clone(),
+        grounder.clone(),
+        DiveSessionConfig {
+            max_steps: 6,
+            record_dir: None,
+        },
+    )
+    .with_max_stuck_steps(0);
+
+    let report = session
+        .run_instruction("Clear the screen annotations and click settings")
+        .expect("multi-clause clear_overlay + click run should succeed");
+
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert_eq!(report.steps_executed, 2);
+    assert_eq!(planner.calls(), 3);
+    assert_eq!(grounder.calls(), 1);
+    assert_eq!(
+        os.recorded_actions(),
+        vec![
+            UiAction::ClearOverlay,
+            UiAction::Click {
+                coord: NormalizedCoord::clamped(820, 120),
+                button: palito_dive::os::MouseButton::Left,
+            },
+        ]
+    );
+}
+
+#[test]
+fn native_adapters_record_and_clear_overlay_targets_on_annotate_and_clear_overlay() {
+    use palito_dive::os::wayland::{WaylandAdapter, WaylandSessionConfig};
+    use palito_dive::os::x11::{X11Adapter, X11SessionConfig};
+    use palito_dive::os::OverlayTarget;
+
+    let region = RegionRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+        scale: 1.0,
+    };
+    let coord = NormalizedCoord::clamped(420, 310);
+    let annotate = UiAction::Annotate {
+        coord,
+        label: Some("Search input".to_string()),
+    };
+    let expected = vec![OverlayTarget {
+        coord,
+        label: Some("Search input".to_string()),
+    }];
+
+    // X11Adapter
+    let x11 = X11Adapter::new(X11SessionConfig::default(), region);
+    assert!(x11.active_overlay_targets().is_empty());
+    x11.inject_action(&annotate)
+        .expect("X11Adapter annotate must succeed");
+    assert_eq!(x11.active_overlay_targets(), expected);
+    x11.inject_action(&UiAction::ClearOverlay)
+        .expect("X11Adapter clear_overlay must succeed");
+    assert!(x11.active_overlay_targets().is_empty());
+
+    // WaylandAdapter
+    let wayland = WaylandAdapter::new_headless(WaylandSessionConfig::default(), region);
+    assert!(wayland.active_overlay_targets().is_empty());
+    wayland
+        .inject_action(&annotate)
+        .expect("WaylandAdapter annotate must succeed");
+    assert_eq!(wayland.active_overlay_targets(), expected);
+    wayland
+        .inject_action(&UiAction::ClearOverlay)
+        .expect("WaylandAdapter clear_overlay must succeed");
+    assert!(wayland.active_overlay_targets().is_empty());
 }

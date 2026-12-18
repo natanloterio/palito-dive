@@ -653,6 +653,37 @@ Source Output #87
         self.assertEqual(sc_guide["score"], 96)
         self.assertFalse(sc_guide["passed"])
 
+        # Case C: Missing annotation near search must NOT award the +4 zero-click bonus
+        state_no_annotate = eval_lib.SkydiveEvaluationState(
+            phase_1_visited_wiki_home=True,
+            phase_1_submitted_search=True,
+            phase_1_reached_rust_article=True,
+            phase_2_opened_new_tab=True,
+            phase_3_muted_transcripts=0,
+            phase_3_text_navigated_wiki=True,
+            phase_4_annotated_near_search=False,
+            phase_4_clicks_during_guide=0,
+            phase_4_overlay_cleared=True,
+            phase_5_takeover_paused_resumed=True,
+            phase_5_double_escape_stopped=True,
+            phase_6_delete_clicked=False,
+            phase_6_safeguard_paused=True,
+            phase_7_custom_instruction_met=True,
+            phase_7_action_speed_verified=True,
+        )
+        sc_no_ann = eval_lib.compute_skydive_scorecard(summary, state_no_annotate, playback_windows)
+        self.assertEqual(sc_no_ann["subscores"]["phase_4_visual_guide"], 4)
+        self.assertFalse(sc_no_ann["passed"])
+
+        # Case D: Missing mute/unmute log events must fail phase_3_ok gate
+        summary_no_mute = eval_lib.parse_dive_logs(
+            [ln for ln in log_lines if "mic mute changed:" not in ln]
+        )
+        sc_no_mute = eval_lib.compute_skydive_scorecard(
+            summary_no_mute, state_delete, playback_windows
+        )
+        self.assertFalse(sc_no_mute["phase_gates"]["phase_3_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

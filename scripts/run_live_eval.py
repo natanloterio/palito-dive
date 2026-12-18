@@ -2211,11 +2211,11 @@ class EvalBridgeTcpServer:
 
         return {"ok": False, "error": f"unsupported bridge op: {op!r}"}
 
-    def _is_point_near_search_control(self, x: float, y: float, radius_px: float = 160.0) -> bool:
+    def _is_point_near_search_control(self, x: float, y: float, radius_px: float = 120.0) -> bool:
         """Check if (x, y) is inside or within `radius_px` of #searchBtn/#searchButton/#searchInput."""
         rects = self.cdp.eval_js(
             "(() => {"
-            " const selectors = ['#searchBtn', '#searchButton', '#searchInput', '#wikiSearchForm'];"
+            " const selectors = ['#searchBtn', '#searchButton', '#searchInput'];"
             " const out = [];"
             " for (const sel of selectors) {"
             "   const el = document.querySelector(sel);"
@@ -3039,13 +3039,13 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 playback_windows.append(audio.play_wav(wav_phase_5_scroll))
                 p5_trigger = _wait_for_any_log_substring(
                     line_queue,
-                    ["VAD: speech ended", "voice transcript"],
+                    ["voice transcript (", "voice transcript:"],
                     timeout=20.0,
                     proc=proc,
                 )
                 if p5_trigger is not None:
                     bridge_server.enqueue_control_event(
-                        {"type": "human_activity", "duration_ms": 500}
+                        {"type": "human_activity", "duration_ms": 600}
                     )
                     resumed_line = _wait_for_log_substring(
                         line_queue,
@@ -3165,8 +3165,8 @@ def _run_skydive_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 fast_settle_gaps = _compute_deliberate_settle_gaps_ms(
                     collected_lines[:main_lines_end]
                 )
-                deliberate_ok = bool(p7_settle_gaps and max(p7_settle_gaps) >= 350.0)
-                fast_ok = (not fast_settle_gaps) or (min(fast_settle_gaps) < 250.0)
+                deliberate_ok = bool(p7_settle_gaps and min(p7_settle_gaps) >= 350.0)
+                fast_ok = bool(fast_settle_gaps and min(fast_settle_gaps) < 250.0)
                 skydive_state.phase_7_action_speed_verified = bool(
                     config_ok and deliberate_ok and fast_ok
                 )

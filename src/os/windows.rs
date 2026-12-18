@@ -103,6 +103,7 @@ pub struct WindowsAdapter {
     latest_frame: Arc<Mutex<Option<CapturedFrame>>>,
     input_tracker: Mutex<WaylandInputTracker>,
     recorded_inputs: Mutex<Vec<SendInputRecord>>,
+    overlay: WindowsOverlay,
     kill_switch: KillSwitchFlag,
 }
 
@@ -116,6 +117,7 @@ impl WindowsAdapter {
             latest_frame: Arc::new(Mutex::new(None)),
             input_tracker: Mutex::new(WaylandInputTracker::default()),
             recorded_inputs: Mutex::new(Vec::new()),
+            overlay: WindowsOverlay::new(region),
             kill_switch: KillSwitchFlag::new(),
         }
     }
@@ -145,6 +147,12 @@ impl WindowsAdapter {
 
     pub fn set_active_region(&self, region: RegionRect) {
         *self.region.lock().expect("windows region lock poisoned") = region;
+        self.overlay.set_region(region);
+    }
+
+    /// Currently active overlay targets rendered via `UiAction::Annotate`.
+    pub fn active_overlay_targets(&self) -> Vec<OverlayTarget> {
+        self.overlay.active_targets()
     }
 
     /// Optional virtual desktop bounding rect for multi-monitor `MOUSEEVENTF_VIRTUALDESK`.
@@ -274,8 +282,14 @@ impl OsAdapter for WindowsAdapter {
                 std::thread::sleep(std::time::Duration::from_millis(*millis));
                 None
             }
-            UiAction::Annotate { coord, .. } => Some(self.map_coord(*coord)),
-            UiAction::ClearOverlay => None,
+            UiAction::Annotate { coord, label } => {
+                self.overlay.draw_target_circle(*coord, label.as_deref())?;
+                Some(self.map_coord(*coord))
+            }
+            UiAction::ClearOverlay => {
+                self.overlay.clear()?;
+                None
+            }
         };
 
         #[cfg(target_os = "windows")]

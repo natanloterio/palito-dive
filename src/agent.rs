@@ -1174,7 +1174,10 @@ pub fn is_sensitive_destructive_step(instruction: &str, plan: &PlanStep) -> Opti
         return None;
     }
     let instr_lower = instruction.to_ascii_lowercase();
-    if instr_lower.contains("confirmed") {
+    if instr_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == "confirm" || w == "confirmed")
+    {
         return None;
     }
 
@@ -1239,6 +1242,11 @@ pub fn is_clear_overlay_instruction(instruction: &str) -> bool {
         || lower.contains("drawing")
         || lower.contains("drawings");
     has_verb && has_noun
+}
+
+fn is_single_clause_instruction(instruction: &str) -> bool {
+    let lower = instruction.trim().to_ascii_lowercase();
+    !lower.contains(" and ") && !lower.contains(" then ")
 }
 
 /// Main desktop agent loop connecting `OsAdapter`, `Planner`, `Grounder`,
@@ -1380,7 +1388,8 @@ impl DiveSession {
                 ));
             }
 
-            if is_visual_guide_only_instruction(instruction)
+            if is_single_clause_instruction(instruction)
+                && is_visual_guide_only_instruction(instruction)
                 && history
                     .iter()
                     .any(|h| h.action.trim().eq_ignore_ascii_case("annotate"))
@@ -1393,7 +1402,8 @@ impl DiveSession {
                 ));
             }
 
-            if is_clear_overlay_instruction(instruction)
+            if is_single_clause_instruction(instruction)
+                && is_clear_overlay_instruction(instruction)
                 && history
                     .iter()
                     .any(|h| h.action.trim().eq_ignore_ascii_case("clear_overlay"))
@@ -1450,11 +1460,9 @@ impl DiveSession {
             }
 
             let t_plan = Instant::now();
-            let instruction_lower = instruction.trim().to_ascii_lowercase();
             let mut plan = if is_clear_overlay_instruction(instruction)
                 && history.is_empty()
-                && !instruction_lower.contains(" and ")
-                && !instruction_lower.contains(" then ")
+                && is_single_clause_instruction(instruction)
             {
                 PlanStep {
                     thought: "Clear screen overlay annotations".to_string(),
@@ -1490,7 +1498,11 @@ impl DiveSession {
                 plan.text = None;
             }
 
+            let has_annotated = history
+                .iter()
+                .any(|h| h.action.trim().eq_ignore_ascii_case("annotate"));
             if is_visual_guide_only_instruction(instruction)
+                && (is_single_clause_instruction(instruction) || !has_annotated)
                 && matches!(
                     plan.action.trim().to_ascii_lowercase().as_str(),
                     "click" | "double_click" | "move"
