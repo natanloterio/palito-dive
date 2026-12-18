@@ -1916,3 +1916,300 @@ fn test_dive_session_detects_ab_ab_ping_pong_toggle_oscillation_as_stuck() {
         report.steps_executed
     );
 }
+
+#[test]
+fn test_close_window_escalates_missed_x_click_to_escape_and_alt_f4_without_regrounding() {
+    use palito_dive::os::OsResult;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    struct WaylandPopupGrabChromeOs {
+        chrome_open: AtomicBool,
+        chrome_focused: AtomicBool,
+        popup_grab_open: AtomicBool,
+        seq: AtomicUsize,
+        actions: Mutex<Vec<UiAction>>,
+        kill_switch: KillSwitchFlag,
+    }
+
+    impl OsAdapter for WaylandPopupGrabChromeOs {
+        fn capture_frame(&self) -> OsResult<CapturedFrame> {
+            let s = self.seq.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            let mut rgba = if self.chrome_open.load(Ordering::SeqCst) {
+                vec![210u8; 100 * 10 * 4]
+            } else {
+                vec![25u8; 100 * 10 * 4]
+            };
+            if self.chrome_open.load(Ordering::SeqCst) && self.popup_grab_open.load(Ordering::SeqCst)
+            {
+                // 1.5% toolbar popup/menu opened by near-miss click at (975, 46)
+                for px in rgba.iter_mut().take(15 * 4) {
+                    *px = 90;
+                }
+            }
+            Ok(CapturedFrame {
+                width: 100,
+                height: 10,
+                rgba,
+                region: RegionRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 10.0,
+                    scale: 1.0,
+                },
+                sequence: s,
+            })
+        }
+
+        fn inject_action(&self, action: &UiAction) -> OsResult<()> {
+            self.actions.lock().unwrap().push(action.clone());
+            match action {
+                UiAction::Click { coord, .. } => {
+                    self.chrome_focused.store(true, Ordering::SeqCst);
+                    if coord.u >= 990 && coord.v <= 30 {
+                        // Exact tiny 5x5 'X' glyph hit
+                        self.chrome_open.store(false, Ordering::SeqCst);
+                    } else {
+                        // Near-miss toolbar click at (975, 46): opens popup grab without closing Chrome!
+                        let cur = self.popup_grab_open.load(Ordering::SeqCst);
+                        self.popup_grab_open.store(!cur, Ordering::SeqCst);
+                    }
+                }
+                UiAction::KeyPress { key } if key.eq_ignore_ascii_case("escape") => {
+                    self.popup_grab_open.store(false, Ordering::SeqCst);
+                }
+                UiAction::KeyCombo { keys } => {
+                    let is_alt_f4 = keys.len() == 2
+                        && keys[0].eq_ignore_ascii_case("alt")
+                        && keys[1].eq_ignore_ascii_case("f4");
+                    // Just like GNOME mutter + Wayland xdg_popup grab: Alt+F4 closes Chrome
+                    // only when Chrome is focused and no popup grab is swallowing keys!
+                    if is_alt_f4
+                        && self.chrome_focused.load(Ordering::SeqCst)
+                        && !self.popup_grab_open.load(Ordering::SeqCst)
+                    {
+                        self.chrome_open.store(false, Ordering::SeqCst);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn flush_pending_input(&self) -> OsResult<()> {
+            Ok(())
+        }
+
+        fn kill_switch_flag(&self) -> KillSwitchFlag {
+            self.kill_switch.clone()
+        }
+    }
+
+    struct VisualClosePlanner;
+    impl Planner for VisualClosePlanner {
+        fn plan(
+            &self,
+            _instruction: &str,
+            frame: &CapturedFrame,
+            _history: &[ActionSchema],
+            _cancel: &CancelFlag,
+        ) -> AgentResult<PlanStep> {
+            // Check pixel outside popup area: 210 means Chrome still open, 25 means desktop/terminal.
+            let bg = frame.rgba.get(50 * 4).copied().unwrap_or(0);
+            if bg == 210 {
+                Ok(PlanStep {
+                    thought: "Google Chrome is open and visible. I will close it by clicking the top-right 'X' close button.".into(),
+                    target_desc: "Google Chrome window's top-right corner 'X' close button".into(),
+                    action: "click".into(),
+                    text: None,
+                })
+            } else {
+                Ok(PlanStep {
+                    thought: "Google Chrome is now closed.".into(),
+                    target_desc: "desktop".into(),
+                    action: "done".into(),
+                    text: None,
+                })
+            }
+        }
+    }
+
+    struct CountingGrounder {
+        calls: AtomicUsize,
+    }
+    impl Grounder for CountingGrounder {
+        fn ground(
+            &self,
+            _plan: &PlanStep,
+            _frame: &CapturedFrame,
+            _cancel: &CancelFlag,
+        ) -> AgentResult<NormalizedCoord> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // Exact near-miss from live 4K log: (975, 46)
+            Ok(NormalizedCoord::new(975, 46).unwrap())
+        }
+    }
+
+    let os = Arc::new(WaylandPopupGrabChromeOs {
+        chrome_open: AtomicBool::new(true),
+        chrome_focused: AtomicBool::new(false),
+        popup_grab_open: AtomicBool::new(false),
+        seq: AtomicUsize::new(0),
+        actions: Mutex::new(Vec::new()),
+        kill_switch: KillSwitchFlag::new(),
+    });
+    let grounder = Arc::new(CountingGrounder {
+        calls: AtomicUsize::new(0),
+    });
+
+    let session = DiveSession::new(
+        os.clone(),
+        Arc::new(VisualClosePlanner),
+        grounder.clone(),
+        DiveSessionConfig {
+            max_steps: 6,
+            record_dir: None,
+        },
+    );
+    let report = session.run_instruction("Close Google Chrome.").unwrap();
+
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert!(
+        !os.chrome_open.load(Ordering::SeqCst),
+        "Chrome window must be closed"
+    );
+    assert_eq!(
+        grounder.calls.load(Ordering::SeqCst),
+        1,
+        "step 1 must escalate to keyboard Alt+F4 without wasting a 2nd 5.7s Grounder pass"
+    );
+}
+
+#[test]
+fn test_close_window_waits_for_close_fade_animation_and_falls_back_to_ctrl_q_if_alt_f4_ignored() {
+    use palito_dive::os::OsResult;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    struct CtrlQDelayedCloseOs {
+        ctrl_q_sent: AtomicBool,
+        polls_after_ctrl_q: AtomicUsize,
+        kill_switch: KillSwitchFlag,
+    }
+
+    impl OsAdapter for CtrlQDelayedCloseOs {
+        fn capture_frame(&self) -> OsResult<CapturedFrame> {
+            let open = if !self.ctrl_q_sent.load(Ordering::SeqCst) {
+                true
+            } else {
+                // Simulate 2 compositor fade-out frames before window disappears
+                self.polls_after_ctrl_q.fetch_add(1, Ordering::SeqCst) < 2
+            };
+            let fill = if open { 200u8 } else { 20u8 };
+            Ok(CapturedFrame {
+                width: 40,
+                height: 40,
+                rgba: vec![fill; 40 * 40 * 4],
+                region: RegionRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 40.0,
+                    height: 40.0,
+                    scale: 1.0,
+                },
+                sequence: 1,
+            })
+        }
+
+        fn inject_action(&self, action: &UiAction) -> OsResult<()> {
+            if let UiAction::KeyCombo { keys } = action
+                && keys.len() == 2
+                && keys[0].eq_ignore_ascii_case("ctrl")
+                && keys[1].eq_ignore_ascii_case("q")
+            {
+                self.ctrl_q_sent.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn flush_pending_input(&self) -> OsResult<()> {
+            Ok(())
+        }
+
+        fn kill_switch_flag(&self) -> KillSwitchFlag {
+            self.kill_switch.clone()
+        }
+    }
+
+    struct OpenCheckPlanner;
+    impl Planner for OpenCheckPlanner {
+        fn plan(
+            &self,
+            _instruction: &str,
+            frame: &CapturedFrame,
+            _history: &[ActionSchema],
+            _cancel: &CancelFlag,
+        ) -> AgentResult<PlanStep> {
+            if frame.rgba[0] == 200 {
+                Ok(PlanStep {
+                    thought: "Still open".into(),
+                    target_desc: "top-right 'X' close button".into(),
+                    action: "click".into(),
+                    text: None,
+                })
+            } else {
+                Ok(PlanStep {
+                    thought: "Closed".into(),
+                    target_desc: "desktop".into(),
+                    action: "done".into(),
+                    text: None,
+                })
+            }
+        }
+    }
+
+    let os = Arc::new(CtrlQDelayedCloseOs {
+        ctrl_q_sent: AtomicBool::new(false),
+        polls_after_ctrl_q: AtomicUsize::new(0),
+        kill_switch: KillSwitchFlag::new(),
+    });
+    let session = DiveSession::new(
+        os.clone(),
+        Arc::new(OpenCheckPlanner),
+        Arc::new(ScriptedGrounder::new(vec![
+            NormalizedCoord::new(975, 46).unwrap(),
+        ])),
+        DiveSessionConfig {
+            max_steps: 6,
+            record_dir: None,
+        },
+    )
+    .with_post_action_settle(Duration::from_millis(15));
+
+    let report = session.run_instruction("Close Google Chrome.").unwrap();
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert!(os.ctrl_q_sent.load(Ordering::SeqCst));
+    assert_eq!(
+        report.steps_executed, 3,
+        "expected step 0 click -> step 1 Alt+F4 -> step 2 Ctrl+Q (waits fade) -> step 3 done"
+    );
+}
+
+#[test]
+fn test_planner_close_prompt_puts_already_closed_done_check_first() {
+    use palito_dive::agent::build_planner_request;
+
+    let frame = sample_frame();
+    let req = build_planner_request("Close Google Chrome.", &frame, &[], false).unwrap();
+    let lower = req.prompt.to_ascii_lowercase();
+    let done_pos = lower.find("already closed").expect("must mention 'already closed'");
+    let never_pos = lower
+        .find("never respond with action=\"done\"")
+        .expect("must still guard against premature done while visible");
+    assert!(
+        done_pos < never_pos,
+        "'already closed -> done' check must come before 'never respond with action=done while visible': {}",
+        req.prompt
+    );
+}
