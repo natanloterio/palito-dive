@@ -1579,3 +1579,340 @@ fn test_planner_prompt_distinguishes_open_already_visible_from_close_instruction
         req.prompt
     );
 }
+
+#[test]
+fn test_planner_open_prompt_omits_close_rule_and_strips_stale_thought_from_history() {
+    use palito_dive::agent::build_planner_request;
+
+    let frame = sample_frame();
+    let history = vec![ActionSchema {
+        thought: "Google Chrome is not open. Need to open it by clicking the Chrome icon on the taskbar.".to_string(),
+        target_desc: "Google Chrome icon on the taskbar/dock".to_string(),
+        action: "click".to_string(),
+        x: 379,
+        y: 985,
+        text: None,
+    }];
+
+    let req = build_planner_request("Open Google Chrome.", &frame, &history, false).unwrap();
+    let lower = req.prompt.to_ascii_lowercase();
+    assert!(
+        !lower.contains("alt+f4") && !lower.contains("never respond with action=\"done\""),
+        "open instructions must not include close-window 'NEVER respond with action=done' wording: {}",
+        req.prompt
+    );
+    assert!(
+        req.prompt.contains("Google Chrome icon on the taskbar/dock") && req.prompt.contains("click"),
+        "action history must preserve executed action and target_desc: {}",
+        req.prompt
+    );
+    assert!(
+        !req.prompt.contains("Google Chrome is not open."),
+        "action history must omit stale visual `thought` text to prevent 4B self-conditioning loops: {}",
+        req.prompt
+    );
+}
+
+#[test]
+fn test_dock_click_waits_until_window_maps_onto_screen_before_next_planner_step() {
+    use palito_dive::os::OsResult;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct DelayedLaunchOs {
+        clicked: AtomicUsize,
+        captures_after_click: AtomicUsize,
+        kill_switch: KillSwitchFlag,
+    }
+
+    impl DelayedLaunchOs {
+        fn make_frame(fill: u8, ripple_px: bool, seq: u64) -> CapturedFrame {
+            let mut rgba = vec![fill; 100 * 10 * 4];
+            if ripple_px {
+                // 0.2% dock highlight ripple (< 5% window map threshold)
+                rgba[0] = fill.wrapping_add(50);
+                rgba[4] = fill.wrapping_add(50);
+            }
+            CapturedFrame {
+                width: 100,
+                height: 10,
+                rgba,
+                region: RegionRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 10.0,
+                    scale: 1.0,
+                },
+                sequence: seq,
+            }
+        }
+    }
+
+    impl OsAdapter for DelayedLaunchOs {
+        fn capture_frame(&self) -> OsResult<CapturedFrame> {
+            if self.clicked.load(Ordering::SeqCst) == 0 {
+                return Ok(Self::make_frame(10, false, 1));
+            }
+            let n = self.captures_after_click.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                // Cold-starting process: window not mapped yet, only tiny dock highlight.
+                Ok(Self::make_frame(10, true, 2 + n as u64))
+            } else {
+                // Window mapped across screen!
+                Ok(Self::make_frame(240, false, 10 + n as u64))
+            }
+        }
+
+        fn inject_action(&self, _action: &UiAction) -> OsResult<()> {
+            self.clicked.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn flush_pending_input(&self) -> OsResult<()> {
+            Ok(())
+        }
+
+        fn kill_switch_flag(&self) -> KillSwitchFlag {
+            self.kill_switch.clone()
+        }
+    }
+
+    struct InspectingPlanner {
+        seen_first_px: Mutex<Vec<u8>>,
+    }
+
+    impl Planner for InspectingPlanner {
+        fn plan(
+            &self,
+            _instruction: &str,
+            frame: &CapturedFrame,
+            history: &[ActionSchema],
+            _cancel: &CancelFlag,
+        ) -> AgentResult<PlanStep> {
+            let px = frame.rgba.get(8).copied().unwrap_or(0);
+            self.seen_first_px.lock().unwrap().push(px);
+            if history.is_empty() {
+                Ok(PlanStep {
+                    thought: "Open Chrome from dock".into(),
+                    target_desc: "Google Chrome icon on the taskbar/dock".into(),
+                    action: "click".into(),
+                    text: None,
+                })
+            } else if px == 240 {
+                Ok(PlanStep {
+                    thought: "Chrome window is now open".into(),
+                    target_desc: "Google Chrome window".into(),
+                    action: "done".into(),
+                    text: None,
+                })
+            } else {
+                Ok(PlanStep {
+                    thought: "Still terminal".into(),
+                    target_desc: "Google Chrome icon on the taskbar/dock".into(),
+                    action: "click".into(),
+                    text: None,
+                })
+            }
+        }
+    }
+
+    let os = Arc::new(DelayedLaunchOs {
+        clicked: AtomicUsize::new(0),
+        captures_after_click: AtomicUsize::new(0),
+        kill_switch: KillSwitchFlag::new(),
+    });
+    let planner = Arc::new(InspectingPlanner {
+        seen_first_px: Mutex::new(Vec::new()),
+    });
+    let grounder = Arc::new(ScriptedGrounder::new(vec![
+        NormalizedCoord::new(379, 985).unwrap(),
+    ]));
+
+    let session = DiveSession::new(os.clone(), planner.clone(), grounder, DiveSessionConfig::default())
+        .with_post_action_settle(Duration::from_millis(15));
+    let report = session.run_instruction("Open Google Chrome.").unwrap();
+
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert_eq!(report.steps_executed, 1);
+    assert_eq!(
+        *planner.seen_first_px.lock().unwrap(),
+        vec![10, 240],
+        "step 1 planner must receive the mapped window frame (240), not the pre-map terminal frame (10)"
+    );
+}
+
+#[test]
+fn test_open_app_dock_minimize_guard_completes_instead_of_reclicking_dock_after_window_opens() {
+    use palito_dive::os::OsResult;
+    use std::sync::Mutex;
+
+    struct ToggleDockOs {
+        window_open: AtomicUsize,
+        clicks: Mutex<Vec<UiAction>>,
+        kill_switch: KillSwitchFlag,
+    }
+
+    impl OsAdapter for ToggleDockOs {
+        fn capture_frame(&self) -> OsResult<CapturedFrame> {
+            let open = self.window_open.load(Ordering::SeqCst) % 2 == 1;
+            let fill = if open { 240u8 } else { 10u8 };
+            Ok(CapturedFrame {
+                width: 40,
+                height: 40,
+                rgba: vec![fill; 40 * 40 * 4],
+                region: RegionRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 40.0,
+                    height: 40.0,
+                    scale: 1.0,
+                },
+                sequence: (self.window_open.load(Ordering::SeqCst) + 1) as u64,
+            })
+        }
+
+        fn inject_action(&self, action: &UiAction) -> OsResult<()> {
+            self.clicks.lock().unwrap().push(action.clone());
+            // Clicking dock icon toggles open <-> minimized!
+            self.window_open.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn flush_pending_input(&self) -> OsResult<()> {
+            Ok(())
+        }
+
+        fn kill_switch_flag(&self) -> KillSwitchFlag {
+            self.kill_switch.clone()
+        }
+    }
+
+    // Stubborn 4B planner keeps outputting click on Chrome dock icon forever even after Chrome opens.
+    let stubborn_steps = (0..8)
+        .map(|_| PlanStep {
+            thought: "Google Chrome is not open. Need to open it by clicking the Chrome icon on the taskbar.".into(),
+            target_desc: "Google Chrome icon on the taskbar/dock".into(),
+            action: "click".into(),
+            text: None,
+        })
+        .collect();
+
+    let os = Arc::new(ToggleDockOs {
+        window_open: AtomicUsize::new(0),
+        clicks: Mutex::new(Vec::new()),
+        kill_switch: KillSwitchFlag::new(),
+    });
+    let planner = Arc::new(ScriptedPlanner::new(stubborn_steps));
+    let grounder = Arc::new(ScriptedGrounder::new(vec![
+        NormalizedCoord::new(379, 985).unwrap(),
+        NormalizedCoord::new(391, 987).unwrap(),
+        NormalizedCoord::new(379, 985).unwrap(),
+    ]));
+
+    let session = DiveSession::new(
+        os.clone(),
+        planner,
+        grounder,
+        DiveSessionConfig {
+            max_steps: 8,
+            record_dir: None,
+        },
+    );
+    let report = session.run_instruction("Open Google Chrome.").unwrap();
+
+    assert_eq!(
+        report.stop_reason,
+        SessionStopReason::Completed,
+        "once clicking the dock icon opens the window across the screen, re-clicking the dock icon must be blocked and 'Open Google Chrome.' must complete"
+    );
+    assert_eq!(
+        os.clicks.lock().unwrap().len(),
+        1,
+        "must inject exactly 1 dock click so the newly opened window is NOT minimized"
+    );
+    assert_eq!(os.window_open.load(Ordering::SeqCst) % 2, 1, "window must remain open");
+}
+
+#[test]
+fn test_dive_session_detects_ab_ab_ping_pong_toggle_oscillation_as_stuck() {
+    use palito_dive::os::OsResult;
+
+    struct PingPongOs {
+        toggles: AtomicUsize,
+        kill_switch: KillSwitchFlag,
+    }
+
+    impl OsAdapter for PingPongOs {
+        fn capture_frame(&self) -> OsResult<CapturedFrame> {
+            let state = self.toggles.load(Ordering::SeqCst);
+            let fill = if state % 2 == 1 { 220u8 } else { 20u8 };
+            Ok(CapturedFrame {
+                width: 32,
+                height: 32,
+                rgba: vec![fill; 32 * 32 * 4],
+                region: RegionRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 32.0,
+                    height: 32.0,
+                    scale: 1.0,
+                },
+                sequence: (state + 1) as u64,
+            })
+        }
+
+        fn inject_action(&self, _action: &UiAction) -> OsResult<()> {
+            self.toggles.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn flush_pending_input(&self) -> OsResult<()> {
+            Ok(())
+        }
+
+        fn kill_switch_flag(&self) -> KillSwitchFlag {
+            self.kill_switch.clone()
+        }
+    }
+
+    let steps = (0..12)
+        .map(|_| PlanStep {
+            thought: "Click sidebar toggle".into(),
+            target_desc: "Sidebar toggle button".into(),
+            action: "click".into(),
+            text: None,
+        })
+        .collect();
+    let coords = (0..12)
+        .map(|i| NormalizedCoord::new(200 + (i % 2) * 4, 300).unwrap())
+        .collect();
+
+    let os = Arc::new(PingPongOs {
+        toggles: AtomicUsize::new(0),
+        kill_switch: KillSwitchFlag::new(),
+    });
+    let session = DiveSession::new(
+        os,
+        Arc::new(ScriptedPlanner::new(steps)),
+        Arc::new(ScriptedGrounder::new(coords)),
+        DiveSessionConfig {
+            max_steps: 12,
+            record_dir: None,
+        },
+    );
+    let report = session
+        .run_instruction("Navigate to settings and export CSV.")
+        .unwrap();
+
+    assert_eq!(
+        report.stop_reason,
+        SessionStopReason::StuckDetected,
+        "A->B->A->B repeated toggle clicks must stop with StuckDetected instead of hitting MaxStepsReached"
+    );
+    assert!(
+        report.steps_executed <= 4,
+        "expected ping-pong detection within <= 4 steps, got {}",
+        report.steps_executed
+    );
+}

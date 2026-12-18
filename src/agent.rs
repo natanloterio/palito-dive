@@ -419,6 +419,28 @@ pub fn build_planner_request(
     build_planner_request_with_options(instruction, frame, history, vision_capable, None)
 }
 
+#[derive(Serialize)]
+struct PlannerHistoryEntry<'a> {
+    step: usize,
+    thought: &'a str,
+    action: &'a str,
+    target_desc: &'a str,
+    x: u16,
+    y: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
+}
+
+fn is_close_instruction(instruction: &str) -> bool {
+    instruction
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| {
+            w.eq_ignore_ascii_case("close")
+                || w.eq_ignore_ascii_case("quit")
+                || w.eq_ignore_ascii_case("exit")
+        })
+}
+
 /// Build the deterministic (`temperature = 0.0`) planner [`LlmRequest`] with optional persistent
 /// `custom_instructions`.
 pub fn build_planner_request_with_options(
@@ -428,12 +450,37 @@ pub fn build_planner_request_with_options(
     vision_capable: bool,
     custom_instructions: Option<&str>,
 ) -> AgentResult<LlmRequest> {
-    let history_json = serde_json::to_string(history)?;
+    let history_entries: Vec<PlannerHistoryEntry<'_>> = history
+        .iter()
+        .enumerate()
+        .map(|(step, item)| {
+            let thought = if is_click_action(&item.action) && is_launcher_or_dock_target(&item.target_desc) {
+                "Clicked taskbar/dock icon to launch application — do not click this dock icon again"
+            } else {
+                item.thought.as_str()
+            };
+            PlannerHistoryEntry {
+                step,
+                thought,
+                action: &item.action,
+                target_desc: &item.target_desc,
+                x: item.x,
+                y: item.y,
+                text: item.text.as_deref(),
+            }
+        })
+        .collect();
+    let history_json = serde_json::to_string(&history_entries)?;
     let custom_block = custom_instructions
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|ci| format!("Custom instructions (always obey): {ci}\n"))
         .unwrap_or_default();
+    let rule_1 = if is_close_instruction(instruction) {
+        "1. Inspect the current screenshot FIRST: for this close/quit instruction, NEVER respond with action=\"done\" while the target window or tab is still visible on screen — click its top-right \"X\" close button (or use action=\"key_press\" with text=\"Alt+F4\" when that window is focused, or text=\"Ctrl+W\" to close a browser tab), and respond with action=\"done\" ONLY once it is gone."
+    } else {
+        "1. Inspect the current screenshot FIRST: if the requested application window, website, new tab, or UI state is ALREADY open and visible on screen (or the instruction is already complete), respond immediately with action=\"done\"."
+    };
     let prompt = format!(
         "You are a desktop automation planner.\n\
          Instruction: {instruction}\n\
@@ -441,7 +488,7 @@ pub fn build_planner_request_with_options(
          Screen frame: {}x{} (sequence {}).\n\
          Previous steps: {history_json}\n\
          Rules:\n\
-         1. Inspect the current screenshot FIRST: for \"open\"/\"go to\" instructions, if the requested application window, website, new tab, or UI state is ALREADY open and visible on screen, respond immediately with action=\"done\". Conversely, for \"close\"/\"quit\"/\"exit\" instructions, NEVER respond with action=\"done\" while that window or tab is still visible on screen — click its top-right \"X\" close button (or use action=\"key_press\" with text=\"Alt+F4\" when that window is focused, or text=\"Ctrl+W\" to close a browser tab), and respond with action=\"done\" ONLY once it is gone.\n\
+         {rule_1}\n\
          2. NEVER click a taskbar/dock application icon if that application's window is already open on screen, or if Previous steps already clicked that taskbar/dock icon, because clicking an open app's taskbar icon minimizes and hides its window.\n\
          3. action=\"type_text\" does NOT click target_desc — before typing into an unfocused address bar, search box, or text field, execute action=\"click\" on that input field first, then action=\"type_text\" with ONLY the literal characters or URL in \"text\" (e.g. \"wikipedia.org\"), then action=\"key_press\" with text=\"Enter\" to submit.\n\
          4. To open a new browser tab, use action=\"key_press\" with text=\"Ctrl+T\" or action=\"click\" on the \"+\" New Tab button in the tab bar — never click the address bar or type a URL when asked only to open a new tab; once the New Tab page is visible, respond with action=\"done\". Keep \"thought\" concise (under 20 words).\n\
@@ -1249,6 +1296,50 @@ fn is_single_clause_instruction(instruction: &str) -> bool {
     !lower.contains(" and ") && !lower.contains(" then ")
 }
 
+fn is_launcher_or_dock_target(target_desc: &str) -> bool {
+    let lower = target_desc.trim().to_ascii_lowercase();
+    lower.contains("dock")
+        || lower.contains("taskbar")
+        || lower.contains("application icon")
+        || lower.contains("app icon")
+        || lower.contains("launcher")
+}
+
+fn is_pure_open_app_instruction(instruction: &str) -> bool {
+    if !is_single_clause_instruction(instruction)
+        || is_close_instruction(instruction)
+        || is_visual_guide_only_instruction(instruction)
+        || is_clear_overlay_instruction(instruction)
+    {
+        return false;
+    }
+    let lower = instruction.trim().to_ascii_lowercase();
+    let starts_open = lower.starts_with("open ")
+        || lower.starts_with("launch ")
+        || lower.starts_with("start ");
+    if !starts_open {
+        return false;
+    }
+    let has_non_app_target = [
+        "http",
+        "www.",
+        ".com",
+        ".org",
+        ".net",
+        ".io",
+        "new tab",
+        " tab",
+        "settings",
+        "page",
+        "menu",
+        "file",
+        "folder",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    !has_non_app_target
+}
+
 /// Main desktop agent loop connecting `OsAdapter`, `Planner`, `Grounder`,
 /// Kill Switch cancellation, and optional local trajectory recording.
 pub struct DiveSession {
@@ -1367,7 +1458,11 @@ impl DiveSession {
         let kill_switch = self.os.kill_switch_flag();
         let mut history = Vec::new();
         let mut prev_frame: Option<CapturedFrame> = None;
+        let mut prev_prev_frame: Option<CapturedFrame> = None;
         let mut consecutive_stuck_steps: usize = 0;
+        let mut oscillation_steps: usize = 0;
+        let mut awaiting_dock_window_open = false;
+        let mut dock_opened_window = false;
 
         for step in 0..self.config.max_steps {
             if self.check_cancelled(&kill_switch, &cancel) {
@@ -1443,9 +1538,15 @@ impl DiveSession {
                 .map(|prev| frame_diff_ratio(prev, &frame))
                 .unwrap_or(1.0);
 
+            if awaiting_dock_window_open && frame_diff >= 0.15 {
+                dock_opened_window = true;
+                awaiting_dock_window_open = false;
+            }
+
             if self.max_stuck_steps > 0 && prev_frame.is_some() {
                 if frame_diff < self.stuck_diff_threshold {
                     consecutive_stuck_steps += 1;
+                    oscillation_steps = 0;
                     if consecutive_stuck_steps >= self.max_stuck_steps {
                         return Ok(self.finish_report(
                             SessionStopReason::StuckDetected,
@@ -1456,6 +1557,31 @@ impl DiveSession {
                     }
                 } else {
                     consecutive_stuck_steps = 0;
+                    if let Some(prev2) = &prev_prev_frame
+                        && history.len() >= 2
+                    {
+                        let h1 = &history[history.len() - 1];
+                        let h2 = &history[history.len() - 2];
+                        let same_spot_click = is_click_action(&h1.action)
+                            && is_click_action(&h2.action)
+                            && h1.x.abs_diff(h2.x) <= 25
+                            && h1.y.abs_diff(h2.y) <= 25;
+                        if same_spot_click && frame_diff_ratio(prev2, &frame) < 0.02 {
+                            oscillation_steps += 1;
+                            if oscillation_steps >= 2 {
+                                return Ok(self.finish_report(
+                                    SessionStopReason::StuckDetected,
+                                    history,
+                                    trajectory_path,
+                                    session_start,
+                                ));
+                            }
+                        } else {
+                            oscillation_steps = 0;
+                        }
+                    } else {
+                        oscillation_steps = 0;
+                    }
                 }
             }
 
@@ -1576,6 +1702,32 @@ impl DiveSession {
                     trajectory_path,
                     session_start,
                 ));
+            }
+
+            if dock_opened_window
+                && is_click_action(&plan.action)
+                && is_launcher_or_dock_target(&plan.target_desc)
+            {
+                if is_pure_open_app_instruction(instruction) {
+                    if self.debug {
+                        eprintln!(
+                            "[{}] [DEBUG] [step {step}] dock minimize guard: window already opened after dock click; completing instruction",
+                            crate::log_ts()
+                        );
+                    }
+                    return Ok(self.finish_report(
+                        SessionStopReason::Completed,
+                        history,
+                        trajectory_path,
+                        session_start,
+                    ));
+                }
+                plan.thought = format!(
+                    "Avoid re-clicking dock icon {:?} after window already opened",
+                    plan.target_desc
+                );
+                plan.action = "wait".to_string();
+                plan.text = Some("250".to_string());
             }
 
             let t_ground_step = Instant::now();
@@ -1774,24 +1926,66 @@ impl DiveSession {
                 rec.record_step(step, &schema)?;
             }
 
+            let clicked_dock_launcher =
+                is_click_action(&schema.action) && is_launcher_or_dock_target(&schema.target_desc);
+            if clicked_dock_launcher {
+                awaiting_dock_window_open = true;
+            }
+
             history.push(schema);
-            prev_frame = Some(frame);
 
             if post_settle_needed {
-                let deadline = Instant::now() + self.post_action_settle;
-                while Instant::now() < deadline {
-                    if self.check_cancelled(&kill_switch, &cancel) {
-                        return Ok(self.finish_report(
-                            SessionStopReason::Cancelled,
-                            history,
-                            trajectory_path,
-                            session_start,
-                        ));
+                if self.sleep_cancellable(self.post_action_settle, &kill_switch, &cancel) {
+                    return Ok(self.finish_report(
+                        SessionStopReason::Cancelled,
+                        history,
+                        trajectory_path,
+                        session_start,
+                    ));
+                }
+                if clicked_dock_launcher {
+                    let poll_step = self
+                        .post_action_settle
+                        .clamp(std::time::Duration::from_millis(15), std::time::Duration::from_millis(80));
+                    let launch_deadline = Instant::now() + std::time::Duration::from_millis(1800);
+                    while Instant::now() < launch_deadline {
+                        if self.check_cancelled(&kill_switch, &cancel) {
+                            return Ok(self.finish_report(
+                                SessionStopReason::Cancelled,
+                                history,
+                                trajectory_path,
+                                session_start,
+                            ));
+                        }
+                        if let Ok(polled) = self.os.capture_frame()
+                            && frame_diff_ratio(&frame, &polled) >= 0.05
+                        {
+                            let extra_settle =
+                                self.post_action_settle.min(std::time::Duration::from_millis(150));
+                            if self.sleep_cancellable(extra_settle, &kill_switch, &cancel) {
+                                return Ok(self.finish_report(
+                                    SessionStopReason::Cancelled,
+                                    history,
+                                    trajectory_path,
+                                    session_start,
+                                ));
+                            }
+                            break;
+                        }
+                        let rem = launch_deadline.saturating_duration_since(Instant::now());
+                        if self.sleep_cancellable(rem.min(poll_step), &kill_switch, &cancel) {
+                            return Ok(self.finish_report(
+                                SessionStopReason::Cancelled,
+                                history,
+                                trajectory_path,
+                                session_start,
+                            ));
+                        }
                     }
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    std::thread::sleep(rem.min(std::time::Duration::from_millis(15)));
                 }
             }
+
+            prev_prev_frame = prev_frame.replace(frame);
         }
 
         Ok(self.finish_report(
@@ -1845,6 +2039,23 @@ impl DiveSession {
             crate::log_ts()
         );
         false
+    }
+
+    fn sleep_cancellable(
+        &self,
+        duration: std::time::Duration,
+        kill_switch: &KillSwitchFlag,
+        cancel: &CancelFlag,
+    ) -> bool {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            if self.check_cancelled(kill_switch, cancel) {
+                return true;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(rem.min(std::time::Duration::from_millis(15)));
+        }
+        self.check_cancelled(kill_switch, cancel)
     }
 
     fn check_cancelled(&self, kill_switch: &KillSwitchFlag, cancel: &CancelFlag) -> bool {
