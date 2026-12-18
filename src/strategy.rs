@@ -99,6 +99,11 @@ fn has_non_app_ui_object(lower: &str) -> bool {
         "tooltips",
         "notification",
         "notifications",
+        "screen",
+        "screens",
+        "overview",
+        "launcher",
+        "grid",
     ];
     lower
         .split(|c: char| !c.is_alphanumeric())
@@ -284,7 +289,7 @@ pub fn build_strategy_plan(
             "STRATEGY: '{app_query}' is not running. Task is already complete — do not press Alt+F4 or Ctrl+Q."
         ),
         (TaskIntent::OpenApp { app_query }, TargetAppStatus::NotRunning) => format!(
-            "STRATEGY: '{app_query}' is not running. Launch it via the application launcher, dock/taskbar icon, or Super key search."
+            "STRATEGY: '{app_query}' is not running. Click '{app_query} application icon on the taskbar/dock' directly if visible on the dock; otherwise use action=\"key_press\" text=\"Super\", type '{app_query}', and press Enter."
         ),
         (TaskIntent::OpenApp { app_query }, TargetAppStatus::MinimizedOrOffScreen) => format!(
             "STRATEGY: '{app_query}' is already running but MINIMIZED or off-screen (active window is '{other_label}'). Click '{app_query}' icon on the taskbar/dock to restore and bring it to the front."
@@ -310,13 +315,11 @@ pub fn build_strategy_plan(
 pub fn is_goal_satisfied_by_state(plan: &StrategyPlan, state: &DesktopStateSnapshot) -> bool {
     match &plan.intent {
         TaskIntent::OpenApp { app_query } => {
-            if state.windows.is_empty() {
+            let matches = state.matching_windows(app_query);
+            if matches.is_empty() {
                 state.is_app_running(app_query)
             } else {
-                state
-                    .matching_windows(app_query)
-                    .into_iter()
-                    .any(|w| !w.minimized && w.showing)
+                matches.into_iter().any(|w| !w.minimized && w.showing)
             }
         }
         TaskIntent::CloseApp { app_query } => {

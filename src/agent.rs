@@ -1433,6 +1433,10 @@ fn is_close_window_instruction(instruction: &str) -> bool {
         "sidebar",
         "notification",
         "banner",
+        "screen",
+        "overview",
+        "launcher",
+        "grid",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
@@ -2111,7 +2115,13 @@ impl DiveSession {
                 }
             }
 
+            let target_app_still_not_running = match (&desktop_state, &strategy.intent) {
+                (Some(snap), TaskIntent::OpenApp { app_query }) => !snap.is_app_running(app_query),
+                _ => false,
+            };
+
             if dock_opened_window
+                && !target_app_still_not_running
                 && is_click_action(&plan.action)
                 && is_launcher_or_dock_target(&plan.target_desc)
             {

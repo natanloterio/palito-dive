@@ -231,3 +231,48 @@ fn test_close_shortcut_safety_fallback_for_none_and_non_atspi_jvm_apps() {
         Some(&non_atspi_absent)
     ));
 }
+
+#[test]
+fn test_close_screen_and_open_app_dock_first_guidance_and_mixed_atspi_snap_apps() {
+    assert_eq!(extract_task_intent("close this screen."), TaskIntent::Other);
+    assert_eq!(extract_task_intent("Close the screen."), TaskIntent::Other);
+    assert_eq!(extract_task_intent("Close the overview."), TaskIntent::Other);
+
+    let snap_without_chrome = DesktopStateSnapshot {
+        running_apps: vec!["Brave Browser".into()],
+        windows: vec![DesktopWindowInfo {
+            app_name: "Brave Browser".into(),
+            title: "YouTube Music - Brave".into(),
+            active: true,
+            minimized: false,
+            showing: true,
+            bounds: Some(WindowBounds {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            }),
+            on_captured_region: true,
+        }],
+    };
+    let open_chrome = build_strategy_plan("Open Google Chrome.", Some(&snap_without_chrome));
+    let g = open_chrome.planner_guidance.to_ascii_lowercase();
+    assert!(
+        !g.contains("application launcher"),
+        "must prefer direct dock/taskbar icon click instead of opening GNOME application launcher grid: {}",
+        open_chrome.planner_guidance
+    );
+    assert!(g.contains("taskbar/dock"));
+
+    // Snap Thunderbird / JVM RustRover: present in /proc running_apps, while OTHER apps
+    // (Brave Browser) populate AT-SPI `windows`, so matching_windows("Thunderbird") is empty.
+    let snap_with_thunderbird = DesktopStateSnapshot {
+        running_apps: vec!["Brave Browser".into(), "Mozilla Thunderbird".into()],
+        windows: snap_without_chrome.windows.clone(),
+    };
+    let open_tb = build_strategy_plan("Open Mozilla Thunderbird.", Some(&snap_without_chrome));
+    assert!(
+        is_goal_satisfied_by_state(&open_tb, &snap_with_thunderbird),
+        "non-AT-SPI Snap/JVM apps must satisfy OpenApp once running in /proc when matching_windows is empty"
+    );
+}
