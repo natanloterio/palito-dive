@@ -16,7 +16,7 @@ use crate::os::{
 };
 #[cfg(feature = "wayland")]
 use crate::os::{NormalizedCoord, OverlayTarget, map_normalized_to_region};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -357,6 +357,7 @@ struct LivePortalHandle {
 struct PipeWireFrameSlot {
     latest_frame: Mutex<Option<CapturedFrame>>,
     frame_ready: Condvar,
+    min_fresh_sequence: AtomicU64,
 }
 
 impl PipeWireFrameSlot {
@@ -364,6 +365,7 @@ impl PipeWireFrameSlot {
         Self {
             latest_frame: Mutex::new(None),
             frame_ready: Condvar::new(),
+            min_fresh_sequence: AtomicU64::new(0),
         }
     }
 
@@ -374,6 +376,21 @@ impl PipeWireFrameSlot {
             .expect("wayland latest_frame lock poisoned");
         *guard = Some(frame);
         self.frame_ready.notify_all();
+    }
+
+    fn current_sequence(&self) -> Option<u64> {
+        let guard = self
+            .latest_frame
+            .lock()
+            .expect("wayland latest_frame lock poisoned");
+        guard.as_ref().map(|f| f.sequence)
+    }
+
+    fn mark_input_injected_after(&self, pre_seq: Option<u64>) {
+        if let Some(seq) = pre_seq {
+            self.min_fresh_sequence
+                .store(seq.saturating_add(1), Ordering::Release);
+        }
     }
 
     fn wait_for_frame(&self, timeout: Duration) -> Option<CapturedFrame> {
@@ -397,6 +414,28 @@ impl PipeWireFrameSlot {
                 break;
             }
         }
+
+        let min_seq = self.min_fresh_sequence.load(Ordering::Acquire);
+        if min_seq > 0 {
+            let fresh_deadline = (Instant::now() + Duration::from_millis(180)).min(deadline);
+            while guard.as_ref().is_some_and(|f| f.sequence < min_seq) {
+                let now = Instant::now();
+                if now >= fresh_deadline {
+                    break;
+                }
+                let remaining = fresh_deadline.saturating_duration_since(now);
+                let (new_guard, wait_res) = self
+                    .frame_ready
+                    .wait_timeout(guard, remaining)
+                    .expect("wayland latest_frame lock poisoned");
+                guard = new_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            self.min_fresh_sequence.store(0, Ordering::Release);
+        }
+
         guard.clone()
     }
 }
@@ -1219,15 +1258,21 @@ impl OsAdapter for WaylandAdapter {
             .lock()
             .expect("wayland input_tracker lock poisoned");
 
+        let pre_seq = self.frame_slot.current_sequence();
+
         #[cfg(all(feature = "wayland", target_os = "linux"))]
         if let Some(portal_mutex) = &self.live_portal {
             let portal = portal_mutex
                 .lock()
                 .expect("wayland live_portal lock poisoned");
-            return self.inject_via_portal(&portal, action, region, &mut tracker);
+            let res = self.inject_via_portal(&portal, action, region, &mut tracker);
+            if res.is_ok() {
+                self.frame_slot.mark_input_injected_after(pre_seq);
+            }
+            return res;
         }
 
-        match action {
+        let res = match action {
             UiAction::Move { coord } => {
                 let _pos = crate::os::map_normalized_to_region(*coord, region);
                 Ok(())
@@ -1279,7 +1324,11 @@ impl OsAdapter for WaylandAdapter {
                 std::thread::sleep(Duration::from_millis(*millis));
                 Ok(())
             }
+        };
+        if res.is_ok() {
+            self.frame_slot.mark_input_injected_after(pre_seq);
         }
+        res
     }
 
     fn flush_pending_input(&self) -> OsResult<()> {

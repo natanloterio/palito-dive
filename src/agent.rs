@@ -5,8 +5,10 @@ use crate::os::{
 use palito::chat::Message;
 use palito::grammar::JsonSchema;
 use palito::manager::client::ImageInput;
+use palito::manager::manifest::KvSpec;
 use palito::manager::{
-    CancelFlag, LlmClient, LlmRequest, ManagerError, ModelManager, Priority, RoleId, Target,
+    CancelFlag, LlmClient, LlmRequest, ManagerError, ModelKind, ModelManager, Priority,
+    ResolvedManifest, RoleId, Target,
 };
 use palito::sampling::Sampling;
 use serde::{Deserialize, Serialize};
@@ -129,12 +131,23 @@ impl ActionSchema {
                     .clone()
                     .unwrap_or_else(|| self.target_desc.clone()),
             })),
-            "key_press" => Ok(Some(UiAction::KeyPress {
-                key: self
+            "key_press" => {
+                let raw_key = self
                     .text
                     .clone()
-                    .unwrap_or_else(|| self.target_desc.clone()),
-            })),
+                    .unwrap_or_else(|| self.target_desc.clone());
+                let trimmed_key = raw_key.trim();
+                if trimmed_key.len() > 1 && trimmed_key.contains('+') {
+                    let parts: Vec<String> = trimmed_key
+                        .split('+')
+                        .map(|p| p.trim().to_string())
+                        .collect();
+                    if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
+                        return Ok(Some(UiAction::KeyCombo { keys: parts }));
+                    }
+                }
+                Ok(Some(UiAction::KeyPress { key: raw_key }))
+            }
             "wait" => Ok(Some(UiAction::Wait { millis: 250 })),
             other => Err(AgentError::InvalidAction(format!(
                 "unsupported action '{other}'"
@@ -285,11 +298,35 @@ fn coord_json_schema() -> JsonSchema {
     .expect("GroundedPoint JSON schema must be valid")
 }
 
-/// Default maximum width (`1344 = 48 * 28`, 16:9 aligned to Qwen2.5-VL's 28px merge grid) for VLM image inputs.
+/// Default maximum width (`1344 = 48 * 28`, 16:9 aligned to Qwen2.5-VL's 28px merge grid) for Grounder VLM image inputs.
 pub const DEFAULT_VLM_MAX_WIDTH: u32 = 1344;
 
-/// Default maximum height (`756 = 27 * 28`, 16:9 aligned to Qwen2.5-VL's 28px merge grid) for VLM image inputs.
+/// Default maximum height (`756 = 27 * 28`, 16:9 aligned to Qwen2.5-VL's 28px merge grid) for Grounder VLM image inputs.
 pub const DEFAULT_VLM_MAX_HEIGHT: u32 = 756;
+
+/// Default maximum width (`1024 = 32 * 32`, 16:9 aligned to Qwen3-VL's 32px merge grid) for Planner VLM image inputs.
+pub const DEFAULT_PLANNER_MAX_WIDTH: u32 = 1024;
+
+/// Default maximum height (`576 = 18 * 32`, 16:9 aligned to Qwen3-VL's 32px merge grid) for Planner VLM image inputs.
+pub const DEFAULT_PLANNER_MAX_HEIGHT: u32 = 576;
+
+/// Default KV context window (`4096` tokens) applied to single-turn Planner/Grounder VLM/LLM
+/// specs when `palito.toml` omits `context_tokens`, preventing a first 128K/256K model from
+/// reserving all GPU VRAM and pushing the second VLM onto CPU fallback.
+pub const DEFAULT_DIVE_VLM_CONTEXT_TOKENS: u32 = 4096;
+
+/// Ensure every `ModelKind::Llm` / `ModelKind::Vlm` in `resolved` has a bounded default
+/// `context_tokens` (`4096`) unless explicitly configured in the user's manifest.
+pub fn apply_default_dive_kv_caps(resolved: &mut ResolvedManifest) {
+    for spec in resolved.models.values_mut() {
+        if matches!(spec.kind, ModelKind::Llm | ModelKind::Vlm) {
+            let kv = spec.kv.get_or_insert_with(KvSpec::default);
+            if kv.context_tokens.is_none() {
+                kv.context_tokens = Some(DEFAULT_DIVE_VLM_CONTEXT_TOKENS);
+            }
+        }
+    }
+}
 
 /// Round `(width, height)` to the nearest multiple of `28` (minimum `28`), matching
 /// Qwen2.5-VL / UI-TARS `smart_resize` (`factor = 28`) so pixel-space coordinate scaling
@@ -297,6 +334,59 @@ pub const DEFAULT_VLM_MAX_HEIGHT: u32 = 756;
 pub fn align_dims_to_qwen_vl_grid(width: u32, height: u32) -> (u32, u32) {
     let align = |v: u32| (v.saturating_add(14) / 28).max(1) * 28;
     (align(width), align(height))
+}
+
+fn should_focus_target_before_type(plan: &PlanStep, history: &[ActionSchema]) -> bool {
+    if !plan.action.trim().eq_ignore_ascii_case("type_text") {
+        return false;
+    }
+    let target = plan.target_desc.trim();
+    if target.is_empty() || target.eq_ignore_ascii_case("none") {
+        return false;
+    }
+    let Some(text) = plan.text.as_deref().map(str::trim) else {
+        return false;
+    };
+    if text.is_empty() || text.eq_ignore_ascii_case(target) {
+        return false;
+    }
+    for prev in history.iter().rev() {
+        let act = prev.action.trim().to_ascii_lowercase();
+        if act == "click" || act == "double_click" {
+            return false;
+        }
+        if act == "key_press" {
+            let key = prev
+                .text
+                .as_deref()
+                .unwrap_or(&prev.target_desc)
+                .trim()
+                .to_ascii_lowercase();
+            if key == "ctrl+l" || key == "control+l" {
+                return false;
+            }
+            let is_in_field_edit_chord = matches!(
+                key.as_str(),
+                "ctrl+a"
+                    | "control+a"
+                    | "ctrl+c"
+                    | "control+c"
+                    | "ctrl+v"
+                    | "control+v"
+                    | "ctrl+x"
+                    | "control+x"
+                    | "ctrl+z"
+                    | "control+z"
+            );
+            if is_in_field_edit_chord {
+                continue;
+            }
+            if key == "enter" || key == "return" || key.contains('+') {
+                return true;
+            }
+        }
+    }
+    true
 }
 
 /// Build the deterministic (`temperature = 0.0`) planner [`LlmRequest`] for a frame and action history.
@@ -313,20 +403,24 @@ pub fn build_planner_request(
          Screen frame: {}x{} (sequence {}).\n\
          Previous steps: {history_json}\n\
          Rules:\n\
-         1. Inspect the current screenshot FIRST: if the requested application window, website, or UI state is ALREADY open and visible on screen (or the instruction is already complete), respond immediately with action=\"done\".\n\
+         1. Inspect the current screenshot FIRST: if the requested application window, website, new tab, or UI state is ALREADY open and visible on screen (or the instruction is already complete), respond immediately with action=\"done\".\n\
          2. NEVER click a taskbar/dock application icon if that application's window is already open on screen, or if Previous steps already clicked that taskbar/dock icon, because clicking an open app's taskbar icon minimizes and hides its window.\n\
-         3. For \"type_text\", set \"text\" to ONLY the literal characters or URL to type (e.g. \"facebook.com\"), and use action=\"key_press\" with text=\"Enter\" on the next step when submitting.\n\
+         3. action=\"type_text\" does NOT click target_desc — before typing into an unfocused address bar, search box, or text field, execute action=\"click\" on that input field first, then action=\"type_text\" with ONLY the literal characters or URL in \"text\" (e.g. \"wikipedia.org\"), then action=\"key_press\" with text=\"Enter\" to submit.\n\
+         4. To open a new browser tab, use action=\"key_press\" with text=\"Ctrl+T\" or action=\"click\" on the \"+\" New Tab button in the tab bar — never click the address bar or type a URL when asked only to open a new tab; once the New Tab page is visible, respond with action=\"done\". Keep \"thought\" concise (under 20 words).\n\
          Respond with a JSON object containing keys: thought, target_desc, action (one of {:?}), and optional text.",
         frame.width, frame.height, frame.sequence, SUPPORTED_ACTIONS
     );
 
-    let (request, _) = maybe_attach_frame_image(
+    let (request, _) = maybe_attach_frame_image_with_max_dims(
         LlmRequest::from_prompt(prompt)
             .with_priority(Priority::Interactive)
             .with_sampling(Sampling::GREEDY)
+            .with_max_tokens(192)
             .with_json_schema(plan_step_json_schema()),
         vision_capable,
         frame,
+        DEFAULT_PLANNER_MAX_WIDTH,
+        DEFAULT_PLANNER_MAX_HEIGHT,
     );
     Ok(request)
 }
@@ -386,13 +480,28 @@ pub fn build_grounder_request(
 }
 
 fn maybe_attach_frame_image(
-    mut request: LlmRequest,
+    request: LlmRequest,
     vision_capable: bool,
     frame: &CapturedFrame,
 ) -> (LlmRequest, Option<(u32, u32)>) {
+    maybe_attach_frame_image_with_max_dims(
+        request,
+        vision_capable,
+        frame,
+        DEFAULT_VLM_MAX_WIDTH,
+        DEFAULT_VLM_MAX_HEIGHT,
+    )
+}
+
+fn maybe_attach_frame_image_with_max_dims(
+    mut request: LlmRequest,
+    vision_capable: bool,
+    frame: &CapturedFrame,
+    max_width: u32,
+    max_height: u32,
+) -> (LlmRequest, Option<(u32, u32)>) {
     if vision_capable {
-        let (width, height, data) =
-            downscale_rgba_for_vlm(frame, DEFAULT_VLM_MAX_WIDTH, DEFAULT_VLM_MAX_HEIGHT);
+        let (width, height, data) = downscale_rgba_for_vlm(frame, max_width, max_height);
         if width > 0 && height > 0 && !data.is_empty() {
             request = request.with_image(ImageInput::RawRgb {
                 width,
@@ -672,8 +781,9 @@ pub enum SessionStopReason {
 pub type StopReason = SessionStopReason;
 
 /// Default visual change ratio threshold below which two consecutive frames are
-/// considered unchanged (`0.5%`).
-pub const DEFAULT_STUCK_DIFF_THRESHOLD: f32 = 0.005;
+/// considered unchanged (`0.01%`, so 4K text-input typing changes of `~0.03%` count as progress
+/// while truly unchanged `0.00%` frames trigger stuck detection).
+pub const DEFAULT_STUCK_DIFF_THRESHOLD: f32 = 0.0001;
 
 /// Default number of consecutive unchanged actions before [`DiveSession`] stops
 /// with [`SessionStopReason::StuckDetected`].
@@ -995,6 +1105,7 @@ pub struct DiveSession {
     two_pass_crop_size: Option<u32>,
     max_stuck_steps: usize,
     stuck_diff_threshold: f32,
+    post_action_settle: std::time::Duration,
     debug: bool,
 }
 
@@ -1014,8 +1125,16 @@ impl DiveSession {
             two_pass_crop_size: None,
             max_stuck_steps: DEFAULT_MAX_STUCK_STEPS,
             stuck_diff_threshold: DEFAULT_STUCK_DIFF_THRESHOLD,
+            post_action_settle: std::time::Duration::ZERO,
             debug: false,
         }
+    }
+
+    /// Configure a cancellation-aware post-action settle delay allowing browser/OS animations
+    /// and page navigations to paint before the next `capture_frame()` call.
+    pub fn with_post_action_settle(mut self, settle: std::time::Duration) -> Self {
+        self.post_action_settle = settle;
+        self
     }
 
     /// Enable or disable per-step `[DEBUG]` agent reasoning, grounding, and OS action logs.
@@ -1149,7 +1268,7 @@ impl DiveSession {
             }
 
             let t_plan = Instant::now();
-            let plan = match self.planner.plan(instruction, &frame, &history, &cancel) {
+            let mut plan = match self.planner.plan(instruction, &frame, &history, &cancel) {
                 Ok(plan) => plan,
                 Err(AgentError::Cancelled)
                 | Err(AgentError::Manager(ManagerError::Cancelled)) => {
@@ -1165,6 +1284,12 @@ impl DiveSession {
                 Err(err) => return Err(err),
             };
             let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+
+            if should_focus_target_before_type(&plan, &history) {
+                plan.thought = format!("Focus {:?} before typing ({})", plan.target_desc, plan.thought);
+                plan.action = "click".to_string();
+                plan.text = None;
+            }
 
             if self.debug {
                 eprintln!(
@@ -1344,7 +1469,9 @@ impl DiveSession {
                 ));
             }
 
+            let mut post_settle_needed = false;
             if let Some(action) = ui_action {
+                let is_explicit_wait = matches!(action, UiAction::Wait { .. });
                 let t_act = Instant::now();
                 self.os.inject_action(&action)?;
                 if self.debug {
@@ -1354,6 +1481,7 @@ impl DiveSession {
                         t_act.elapsed().as_secs_f64() * 1000.0
                     );
                 }
+                post_settle_needed = !is_explicit_wait && !self.post_action_settle.is_zero();
             }
 
             if let Some(rec) = &recorder {
@@ -1362,6 +1490,22 @@ impl DiveSession {
 
             history.push(schema);
             prev_frame = Some(frame);
+
+            if post_settle_needed {
+                let deadline = Instant::now() + self.post_action_settle;
+                while Instant::now() < deadline {
+                    if self.check_cancelled(&kill_switch, &cancel) {
+                        return Ok(self.finish_report(
+                            SessionStopReason::Cancelled,
+                            history,
+                            trajectory_path,
+                            session_start,
+                        ));
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(rem.min(std::time::Duration::from_millis(15)));
+                }
+            }
         }
 
         Ok(self.finish_report(

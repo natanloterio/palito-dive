@@ -736,3 +736,62 @@ fn test_platform_adapter_factory_detects_target_os_and_session() {
         assert!(!adapter.kill_switch_flag().is_cancelled());
     }
 }
+
+#[test]
+fn test_wayland_adapter_waits_for_fresh_sequence_after_inject_action_and_falls_back_when_static() {
+    use palito_dive::os::wayland::{WaylandAdapter, WaylandSessionConfig};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let region = RegionRect::from_physical(0.0, 0.0, 1920, 1080, 1.0);
+    let adapter = Arc::new(WaylandAdapter::new_headless(
+        WaylandSessionConfig::default(),
+        region,
+    ));
+
+    adapter.push_frame(CapturedFrame {
+        width: 1920,
+        height: 1080,
+        rgba: vec![10; 16],
+        region,
+        sequence: 1,
+    });
+    assert_eq!(adapter.capture_frame().unwrap().sequence, 1);
+
+    // Injecting an action must mark seq=1 stale so the next capture_frame() waits for seq >= 2.
+    adapter
+        .inject_action(&UiAction::Click {
+            coord: NormalizedCoord::new(500, 985).unwrap(),
+            button: MouseButton::Left,
+        })
+        .unwrap();
+
+    let producer = Arc::clone(&adapter);
+    let bg = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(35));
+        producer.push_frame(CapturedFrame {
+            width: 1920,
+            height: 1080,
+            rgba: vec![200; 16],
+            region,
+            sequence: 2,
+        });
+    });
+
+    let fresh = adapter.capture_frame().unwrap();
+    bg.join().unwrap();
+    assert_eq!(
+        fresh.sequence, 2,
+        "capture_frame after inject_action must wait for fresh PipeWire frame instead of returning pre-click seq=1"
+    );
+
+    // If compositor sends no damage frames (genuinely static screen), capture_frame falls back cleanly.
+    adapter
+        .inject_action(&UiAction::Click {
+            coord: NormalizedCoord::new(100, 100).unwrap(),
+            button: MouseButton::Left,
+        })
+        .unwrap();
+    let static_fallback = adapter.capture_frame().unwrap();
+    assert_eq!(static_fallback.sequence, 2);
+}

@@ -4,6 +4,7 @@ use palito::manager::{
 };
 use palito_dive::agent::{
     DiveSession, DiveSessionConfig, Grounder, SessionStopReason, UnifiedSingleModelAgent,
+    apply_default_dive_kv_caps,
 };
 use palito_dive::doctor::run_doctor;
 use palito_dive::jepa::{JepaDecisionGrounder, SafetensorsVJepa2Encoder, VJepa2Config};
@@ -221,7 +222,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let device = manifest.runtime.device.unwrap_or(0);
     let hw = HardwareProbe::detect(manifest.runtime.backend.as_deref(), device);
-    let resolved = manifest.resolve_profile(&hw, cli.profile.as_deref())?;
+    let mut resolved = manifest.resolve_profile(&hw, cli.profile.as_deref())?;
+    apply_default_dive_kv_caps(&mut resolved);
     let grounder_is_uitars = resolved
         .roles
         .get(&RoleId::from("grounder"))
@@ -302,6 +304,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             record_dir: cli.record,
         },
     )
+    .with_post_action_settle(std::time::Duration::from_millis(150))
     .with_debug(cli.debug);
     if let Some((refiner, _)) = vjepa_refiner {
         session = session.with_vjepa_refiner(refiner, 256, 10);
@@ -506,6 +509,7 @@ fn run_interactive_session(
             let tts_playing = Arc::new(std::sync::atomic::AtomicBool::new(false));
             #[cfg(feature = "mic")]
             let tts_playing_mic = Arc::clone(&tts_playing);
+            let mut planner_loaded = false;
 
             #[cfg(feature = "mic")]
             let live_mic = if voice_enabled {
@@ -516,14 +520,25 @@ fn run_interactive_session(
                 use std::sync::atomic::Ordering;
 
                 worker_island.set_status("Loading models...");
-                worker_island.set_download_progress("stt", 65.0, "Loading STT...");
+                worker_island.set_download_progress("stt", 50.0, "Loading STT...");
                 let stt_client = match manager.stt(Target::Role(RoleId::from("stt"))) {
-                    Ok(client) => Some(client),
+                    Ok(client) => {
+                        let warmup_pcm =
+                            palito_dive::voice::prepare_whisper_pcm(&[0.0f32; 16_000]);
+                        let _ = client.transcribe(&warmup_pcm, CancelFlag::new());
+                        Some(client)
+                    }
                     Err(err) => {
                         eprintln!("[palito-dive] warning: failed to load STT role 'stt': {err}");
                         None
                     }
                 };
+                worker_island.set_download_progress("planner", 75.0, "Loading Planner...");
+                if manager.llm(Target::Role(RoleId::from("planner"))).is_ok() {
+                    planner_loaded = true;
+                }
+                worker_island.set_download_progress("grounder", 90.0, "Loading Grounder...");
+                let _ = manager.llm(Target::Role(RoleId::from("grounder")));
                 let default_vad_cfg = VadConfig::default();
                 let pre_roll_cap = default_vad_cfg.min_speech_frames.saturating_sub(1);
                 let mut vad: Option<VadDetector> = None;
@@ -648,11 +663,14 @@ fn run_interactive_session(
                                     );
                                     let whisper_pcm =
                                         palito_dive::voice::prepare_whisper_pcm(&pcm);
+                                    let _stt_guard =
+                                        voice_island.start_voice_transcription_guard();
                                     if !voice_island.is_busy() {
                                         voice_island.set_status("Transcribing...");
                                     }
                                     let t_stt = std::time::Instant::now();
-                                    match stt.transcribe(&whisper_pcm, CancelFlag::new()) {
+                                    let stt_res = stt.transcribe(&whisper_pcm, CancelFlag::new());
+                                    match stt_res {
                                         Ok(transcript) => {
                                             let stt_ms = t_stt.elapsed().as_secs_f64() * 1000.0;
                                             let text = transcript.text.trim().to_string();
@@ -680,6 +698,7 @@ fn run_interactive_session(
                                             }
                                         }
                                     }
+                                    drop(_stt_guard);
                                 } else if !voice_island.is_busy() {
                                     voice_island.set_status(
                                         "Voice detected (configure stt role to transcribe)",
@@ -723,7 +742,6 @@ fn run_interactive_session(
 
             #[cfg(feature = "mic")]
             let mut active_tts_cancel: Option<CancelFlag> = None;
-            let mut planner_loaded = false;
             let mut pending_barge_in: Option<String> = None;
 
             while let Some(cmd) = pending_barge_in.take().or_else(|| rx.recv().ok()) {
@@ -787,9 +805,24 @@ fn run_interactive_session(
                     }
                 };
 
-                // If a voice/text barge-in preempted this session, coalesce to the latest
-                // queued instruction and jump straight into it without speaking "Stopped.".
+                // If a voice/text barge-in preempted this session, wait for any in-flight
+                // Whisper STT pass to finish queueing the interrupting command, coalesce to the
+                // latest queued instruction, and jump straight into it without speaking "Stopped.".
                 if cancelled {
+                    let wait_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(3000);
+                    loop {
+                        while let Ok(newer) = rx.try_recv() {
+                            pending_barge_in = Some(newer);
+                        }
+                        if pending_barge_in.is_some()
+                            || !worker_island.is_voice_transcribing()
+                            || std::time::Instant::now() >= wait_deadline
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
                     while let Ok(newer) = rx.try_recv() {
                         pending_barge_in = Some(newer);
                     }

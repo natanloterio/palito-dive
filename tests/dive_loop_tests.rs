@@ -1153,3 +1153,415 @@ fn test_downscale_rgba_for_vlm_4k_to_720p_and_512_crop_passthrough() {
     assert_eq!(rgb_crop.len(), 512 * 512 * 3);
     assert_eq!(&rgb_crop[0..6], &[0, 0, 0, 1, 3, 7]);
 }
+
+#[test]
+fn test_planner_prompt_requires_focusing_input_before_type_text_and_uses_1024x576() {
+    use palito_dive::agent::{build_grounder_request, build_planner_request};
+
+    let w_4k = 3840u32;
+    let h_4k = 2160u32;
+    let frame_4k = CapturedFrame {
+        width: w_4k,
+        height: h_4k,
+        rgba: vec![200u8; (w_4k as usize) * (h_4k as usize) * 4],
+        region: RegionRect {
+            x: 0.0,
+            y: 0.0,
+            width: w_4k as f64,
+            height: h_4k as f64,
+            scale: 1.0,
+        },
+        sequence: 1,
+    };
+
+    let planner_req =
+        build_planner_request("Go to wikipedia.org", &frame_4k, &[], true).expect("planner req");
+    assert_eq!(planner_req.max_tokens, Some(192));
+    let lower = planner_req.prompt.to_ascii_lowercase();
+    assert!(
+        lower.contains("does not click") && lower.contains("click"),
+        "planner prompt must instruct clicking/focusing an input field before type_text: {}",
+        planner_req.prompt
+    );
+    match planner_req.images.as_slice() {
+        [ImageInput::RawRgb { width, height, .. }] => {
+            assert_eq!((*width, *height), (1024, 576));
+        }
+        other => panic!("expected 1024x576 RawRgb planner image, got {other:?}"),
+    }
+
+    // Grounder must continue receiving full 1344x756 for fine 4K coordinate grounding.
+    let plan = PlanStep {
+        thought: "Click address bar".into(),
+        target_desc: "the browser address bar".into(),
+        action: "click".into(),
+        text: None,
+    };
+    let (grounder_req, pixel_dims) = build_grounder_request(&plan, &frame_4k, true, true);
+    assert_eq!(pixel_dims, Some((1344, 756)));
+    match grounder_req.images.as_slice() {
+        [ImageInput::RawRgb { width, height, .. }] => {
+            assert_eq!((*width, *height), (1344, 756));
+        }
+        other => panic!("expected 1344x756 RawRgb grounder image, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_post_action_settle_waits_between_action_and_capture_and_aborts_on_cancel() {
+    use std::time::{Duration, Instant};
+
+    let os = Arc::new(MockOsAdapter::with_frame(sample_frame()));
+    let planner = Arc::new(ScriptedPlanner::new(vec![
+        PlanStep {
+            thought: "Click address bar".into(),
+            target_desc: "Address bar".into(),
+            action: "click".into(),
+            text: None,
+        },
+        PlanStep {
+            thought: "Done".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+    let grounder = Arc::new(ScriptedGrounder::new(vec![
+        NormalizedCoord::new(500, 50).unwrap(),
+    ]));
+    let session = DiveSession::new(
+        os,
+        planner,
+        grounder,
+        DiveSessionConfig {
+            max_steps: 5,
+            record_dir: None,
+        },
+    )
+    .with_max_stuck_steps(0)
+    .with_post_action_settle(Duration::from_millis(80));
+
+    let t0 = Instant::now();
+    let report = session.run_instruction("Click address bar").unwrap();
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert!(
+        t0.elapsed() >= Duration::from_millis(70),
+        "expected >= 70ms settle delay after click, got {:?}",
+        t0.elapsed()
+    );
+
+    // Cancellation during a long post-action settle must abort promptly (< 150ms).
+    let os_cancel = Arc::new(MockOsAdapter::with_frame(sample_frame()));
+    let planner_cancel = Arc::new(ScriptedPlanner::new(vec![
+        PlanStep {
+            thought: "Click".into(),
+            target_desc: "Button".into(),
+            action: "click".into(),
+            text: None,
+        },
+        PlanStep {
+            thought: "Done".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+    let grounder_cancel = Arc::new(ScriptedGrounder::new(vec![
+        NormalizedCoord::new(500, 500).unwrap(),
+    ]));
+    let session_cancel = DiveSession::new(
+        os_cancel,
+        planner_cancel,
+        grounder_cancel,
+        DiveSessionConfig::default(),
+    )
+    .with_max_stuck_steps(0)
+    .with_post_action_settle(Duration::from_millis(600));
+
+    let cancel = CancelFlag::new();
+    let cancel_bg = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        cancel_bg.cancel();
+    });
+    let t_cancel = Instant::now();
+    let rep = session_cancel
+        .run_instruction_with_cancel("Click", cancel)
+        .unwrap();
+    assert_eq!(rep.stop_reason, SessionStopReason::Cancelled);
+    assert_eq!(
+        rep.steps_executed, 1,
+        "action already injected before settle cancellation must be recorded in history"
+    );
+    assert!(
+        t_cancel.elapsed() < Duration::from_millis(200),
+        "settle wait must abort promptly on cancel, took {:?}",
+        t_cancel.elapsed()
+    );
+}
+
+#[test]
+fn test_dive_session_auto_focuses_unfocused_target_before_type_text() {
+    let os = Arc::new(MockOsAdapter::with_frame(sample_frame()));
+    // Eager planner tries to `type_text` directly on Step 0 (empty history) and on Step 3
+    // (immediately after `Enter` navigation reset focus). DiveSession must coerce both
+    // unfocused `type_text` attempts into `click` on `target_desc` first, then allow the
+    // follow-up `type_text` to execute without calling Grounder.
+    let planner = Arc::new(ScriptedPlanner::new(vec![
+        PlanStep {
+            thought: "Type URL right away".into(),
+            target_desc: "Address bar".into(),
+            action: "type_text".into(),
+            text: Some("wikipedia.org".into()),
+        },
+        PlanStep {
+            thought: "Now address bar is clicked, type URL".into(),
+            target_desc: "Address bar".into(),
+            action: "type_text".into(),
+            text: Some("wikipedia.org".into()),
+        },
+        PlanStep {
+            thought: "Submit URL".into(),
+            target_desc: "Address bar".into(),
+            action: "key_press".into(),
+            text: Some("Enter".into()),
+        },
+        PlanStep {
+            thought: "Eagerly type search query on new page".into(),
+            target_desc: "Search box".into(),
+            action: "type_text".into(),
+            text: Some("Rust".into()),
+        },
+        PlanStep {
+            thought: "Select all existing text in search box".into(),
+            target_desc: "Search box".into(),
+            action: "key_press".into(),
+            text: Some("Ctrl+A".into()),
+        },
+        PlanStep {
+            thought: "Now search box is clicked and selected, type query".into(),
+            target_desc: "Search box".into(),
+            action: "type_text".into(),
+            text: Some("Rust".into()),
+        },
+        PlanStep {
+            thought: "All done".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+    // Only 2 Grounder coords supplied — proving Grounder runs ONLY on the 2 coerced Click steps
+    // and is skipped on the 2 focused TypeText steps + KeyPress/Ctrl+A steps!
+    let grounder = Arc::new(ScriptedGrounder::new(vec![
+        NormalizedCoord::new(235, 29).unwrap(),
+        NormalizedCoord::new(464, 263).unwrap(),
+    ]));
+
+    let session = DiveSession::new(os.clone(), planner, grounder, DiveSessionConfig::default())
+        .with_max_stuck_steps(0);
+    let report = session
+        .run_instruction("Go to wikipedia.org and search Rust")
+        .unwrap();
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert_eq!(report.steps_executed, 6);
+    assert_eq!(
+        os.recorded_actions(),
+        vec![
+            UiAction::Click {
+                coord: NormalizedCoord::new(235, 29).unwrap(),
+                button: MouseButton::Left,
+            },
+            UiAction::TypeText {
+                text: "wikipedia.org".into(),
+            },
+            UiAction::KeyPress {
+                key: "Enter".into(),
+            },
+            UiAction::Click {
+                coord: NormalizedCoord::new(464, 263).unwrap(),
+                button: MouseButton::Left,
+            },
+            UiAction::KeyCombo {
+                keys: vec!["Ctrl".into(), "A".into()],
+            },
+            UiAction::TypeText {
+                text: "Rust".into(),
+            },
+        ]
+    );
+
+    // Key chord ("Ctrl+T") in key_press maps to UiAction::KeyCombo.
+    let chord_schema = ActionSchema {
+        thought: "New tab shortcut".into(),
+        target_desc: "Browser".into(),
+        action: "key_press".into(),
+        x: 500,
+        y: 500,
+        text: Some("Ctrl+T".into()),
+    };
+    assert_eq!(
+        chord_schema.to_ui_action().unwrap(),
+        Some(UiAction::KeyCombo {
+            keys: vec!["Ctrl".to_string(), "T".to_string()]
+        })
+    );
+}
+
+#[test]
+fn test_4k_typing_pixel_diff_does_not_trigger_false_stuck_detection() {
+    use palito_dive::os::{KillSwitchFlag, OsAdapter, OsResult};
+    use std::sync::Mutex;
+
+    // 100x100 = 10,000 pixels; mutating 3 pixels per step gives frame_diff = 0.0003 (0.03%),
+    // matching typing "wikipedia.org" inside a 4K (3840x2160) browser address bar.
+    struct Subtle4kProgressOs {
+        step_counter: AtomicUsize,
+        actions: Mutex<Vec<UiAction>>,
+        kill: KillSwitchFlag,
+    }
+    impl OsAdapter for Subtle4kProgressOs {
+        fn capture_frame(&self) -> OsResult<CapturedFrame> {
+            let k = self.step_counter.fetch_add(1, Ordering::SeqCst);
+            let mut rgba = vec![240u8; 100 * 100 * 4];
+            for i in 0..(k * 3).min(100) {
+                rgba[i * 4] = 10;
+            }
+            Ok(CapturedFrame {
+                width: 100,
+                height: 100,
+                rgba,
+                region: RegionRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                    scale: 1.0,
+                },
+                sequence: k as u64 + 1,
+            })
+        }
+        fn inject_action(&self, action: &UiAction) -> OsResult<()> {
+            self.actions.lock().unwrap().push(action.clone());
+            Ok(())
+        }
+        fn flush_pending_input(&self) -> OsResult<()> {
+            Ok(())
+        }
+        fn kill_switch_flag(&self) -> KillSwitchFlag {
+            self.kill.clone()
+        }
+    }
+
+    let os = Arc::new(Subtle4kProgressOs {
+        step_counter: AtomicUsize::new(0),
+        actions: Mutex::new(Vec::new()),
+        kill: KillSwitchFlag::new(),
+    });
+    let planner = Arc::new(ScriptedPlanner::new(vec![
+        PlanStep {
+            thought: "Click omnibox".into(),
+            target_desc: "Address bar".into(),
+            action: "click".into(),
+            text: None,
+        },
+        PlanStep {
+            thought: "Type domain".into(),
+            target_desc: "Address bar".into(),
+            action: "type_text".into(),
+            text: Some("wikipedia.org".into()),
+        },
+        PlanStep {
+            thought: "Submit".into(),
+            target_desc: "Address bar".into(),
+            action: "key_press".into(),
+            text: Some("Enter".into()),
+        },
+        PlanStep {
+            thought: "Type query into already-focused field".into(),
+            target_desc: "none".into(),
+            action: "type_text".into(),
+            text: Some("Rust".into()),
+        },
+        PlanStep {
+            thought: "Done".into(),
+            target_desc: "none".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+    let grounder = Arc::new(ScriptedGrounder::new(vec![
+        NormalizedCoord::new(300, 30).unwrap(),
+    ]));
+
+    let session = DiveSession::new(os, planner, grounder, DiveSessionConfig::default());
+    let report = session
+        .run_instruction("Go to wikipedia.org and search Rust")
+        .unwrap();
+    assert_eq!(
+        report.stop_reason,
+        SessionStopReason::Completed,
+        "0.03% 4K typing pixel change must not trigger false StuckDetected"
+    );
+    assert_eq!(report.steps_executed, 4);
+}
+
+#[test]
+fn test_apply_default_dive_kv_caps_sets_4096_without_overriding_explicit_toml() {
+    use palito::manager::ModelId;
+    use palito_dive::agent::{DEFAULT_DIVE_VLM_CONTEXT_TOKENS, apply_default_dive_kv_caps};
+
+    let manifest = Manifest::from_toml_str(
+        r#"
+manifest_version = 1
+
+[runtime]
+backend = "cuda"
+
+[models.planner_4b]
+kind = "vlm"
+source = "registry:qwen3-vl-4b"
+residency = "pinned_gpu"
+
+[models.grounder_custom]
+kind = "vlm"
+source = "file:///tmp/uitars.gguf"
+residency = "pinned_gpu"
+
+[models.grounder_custom.kv]
+context_tokens = 8192
+quant = "q8_0"
+
+[models.stt]
+kind = "stt"
+source = "file:///tmp/whisper.bin"
+residency = "pinned_gpu"
+
+[roles]
+planner = "planner_4b"
+grounder = "grounder_custom"
+stt = "stt"
+"#,
+    )
+    .unwrap();
+    let hw = HardwareProbe::detect(Some("cuda"), 0);
+    let mut resolved = manifest.resolve_profile(&hw, None).unwrap();
+
+    apply_default_dive_kv_caps(&mut resolved);
+
+    assert_eq!(DEFAULT_DIVE_VLM_CONTEXT_TOKENS, 4096);
+    assert_eq!(
+        resolved.models[&ModelId::from("planner_4b")]
+            .kv
+            .as_ref()
+            .and_then(|kv| kv.context_tokens),
+        Some(4096)
+    );
+    let custom_kv = resolved.models[&ModelId::from("grounder_custom")]
+        .kv
+        .as_ref()
+        .unwrap();
+    assert_eq!(custom_kv.context_tokens, Some(8192));
+    assert_eq!(custom_kv.quant.as_deref(), Some("q8_0"));
+    assert!(resolved.models[&ModelId::from("stt")].kv.is_none());
+}

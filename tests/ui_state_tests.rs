@@ -235,3 +235,62 @@ fn island_submit_command_while_busy_cancels_active_session_for_barge_in() {
     );
     assert_eq!(rx.recv().unwrap(), "Go to facebook.com.");
 }
+
+#[test]
+fn island_begin_voice_transcription_preempts_busy_session_immediately() {
+    let cancel = CancelFlag::new();
+    let os_kill_switch = KillSwitchFlag::new();
+    let state = IslandSharedState::new(cancel.clone()).with_kill_switch(os_kill_switch.clone());
+
+    assert!(!state.is_voice_transcribing());
+    // While idle, starting STT marks transcribing=true without cancelling anything.
+    assert!(!state.begin_voice_transcription());
+    assert!(state.is_voice_transcribing());
+    assert!(!cancel.is_cancelled());
+    state.finish_voice_transcription();
+    assert!(!state.is_voice_transcribing());
+
+    // While busy executing a VLM step, starting STT immediately cancels the active turn's
+    // CancelFlag (freeing the GPU scheduler for Whisper) without tripping the permanent OS kill switch.
+    let active_cancel = state.reset_cancel();
+    state.set_busy(true);
+    assert!(state.begin_voice_transcription());
+    assert!(state.is_voice_transcribing());
+    assert!(active_cancel.is_cancelled());
+    assert!(!os_kill_switch.is_cancelled());
+    state.finish_voice_transcription();
+    assert!(!state.is_voice_transcribing());
+
+    // RAII guard clears voice_transcribing automatically on drop.
+    {
+        let _guard = state.start_voice_transcription_guard();
+        assert!(state.is_voice_transcribing());
+    }
+    assert!(!state.is_voice_transcribing());
+
+    // Regression test for Critical #1: if a worker immediately dequeues `cmd` on `rx` and
+    // calls `reset_cancel()` while `is_busy()` is true, `submit_command` must only cancel
+    // the PREVIOUS turn's CancelFlag, never the newly installed turn's CancelFlag.
+    for _ in 0..50 {
+        let prev_flag = state.reset_cancel();
+        state.set_busy(true);
+        let worker_state = state.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (rx_local_tx, rx_local) = std::sync::mpsc::channel::<String>();
+        state.attach_command_sender(rx_local_tx);
+        let worker = std::thread::spawn(move || {
+            let msg = rx_local.recv().unwrap();
+            let new_flag = worker_state.reset_cancel();
+            done_tx.send((msg, new_flag)).unwrap();
+        });
+        assert!(state.submit_command("Open a new tab.".to_string()));
+        let (msg, new_flag) = done_rx.recv().unwrap();
+        worker.join().unwrap();
+        assert_eq!(msg, "Open a new tab.");
+        assert!(prev_flag.is_cancelled());
+        assert!(
+            !new_flag.is_cancelled(),
+            "submit_command must never cancel the newly reset CancelFlag of the barge-in turn"
+        );
+    }
+}
