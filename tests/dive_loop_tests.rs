@@ -2197,19 +2197,212 @@ fn test_close_window_waits_for_close_fade_animation_and_falls_back_to_ctrl_q_if_
 }
 
 #[test]
-fn test_planner_close_prompt_puts_already_closed_done_check_first() {
+fn test_planner_close_prompt_forbids_zero_step_done_and_enables_already_closed_on_step_1() {
     use palito_dive::agent::build_planner_request;
 
     let frame = sample_frame();
-    let req = build_planner_request("Close Google Chrome.", &frame, &[], false).unwrap();
-    let lower = req.prompt.to_ascii_lowercase();
-    let done_pos = lower.find("already closed").expect("must mention 'already closed'");
-    let never_pos = lower
+    let req_step0 = build_planner_request("Close Rust Rover.", &frame, &[], false).unwrap();
+    let lower0 = req_step0.prompt.to_ascii_lowercase();
+    assert!(
+        !lower0.contains("already closed"),
+        "step 0 close prompt must not invite premature 0-step 'already closed -> done' exit: {}",
+        req_step0.prompt
+    );
+    assert!(
+        lower0.contains("never respond with action=\"done\"") && lower0.contains("alt+f4"),
+        "step 0 close prompt must forbid premature done and instruct closing: {}",
+        req_step0.prompt
+    );
+
+    let prev = vec![ActionSchema {
+        thought: "Close window".into(),
+        target_desc: "close button".into(),
+        action: "key_press".into(),
+        x: 500,
+        y: 500,
+        text: Some("Alt+F4".into()),
+    }];
+    let req_step1 = build_planner_request("Close Rust Rover.", &frame, &prev, false).unwrap();
+    let lower1 = req_step1.prompt.to_ascii_lowercase();
+    let done_pos = lower1
+        .find("already closed")
+        .expect("step 1+ close prompt must mention 'already closed'");
+    let never_pos = lower1
         .find("never respond with action=\"done\"")
-        .expect("must still guard against premature done while visible");
+        .expect("step 1+ close prompt must still guard while visible");
     assert!(
         done_pos < never_pos,
-        "'already closed -> done' check must come before 'never respond with action=done while visible': {}",
-        req.prompt
+        "'already closed -> done' check must come first on step 1+: {}",
+        req_step1.prompt
+    );
+}
+
+#[test]
+fn test_close_window_zero_step_done_falls_back_to_alt_f4_and_closes_ide() {
+    use palito_dive::os::OsResult;
+    use std::sync::atomic::AtomicBool;
+
+    struct IdeWindowOs {
+        ide_open: AtomicBool,
+        kill_switch: KillSwitchFlag,
+    }
+
+    impl OsAdapter for IdeWindowOs {
+        fn capture_frame(&self) -> OsResult<CapturedFrame> {
+            let fill = if self.ide_open.load(Ordering::SeqCst) {
+                45u8
+            } else {
+                15u8
+            };
+            Ok(CapturedFrame {
+                width: 40,
+                height: 40,
+                rgba: vec![fill; 40 * 40 * 4],
+                region: RegionRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 40.0,
+                    height: 40.0,
+                    scale: 1.0,
+                },
+                sequence: 1,
+            })
+        }
+
+        fn inject_action(&self, action: &UiAction) -> OsResult<()> {
+            if let UiAction::KeyCombo { keys } = action
+                && keys.len() == 2
+                && keys[0].eq_ignore_ascii_case("alt")
+                && keys[1].eq_ignore_ascii_case("f4")
+            {
+                self.ide_open.store(false, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn flush_pending_input(&self) -> OsResult<()> {
+            Ok(())
+        }
+
+        fn kill_switch_flag(&self) -> KillSwitchFlag {
+            self.kill_switch.clone()
+        }
+    }
+
+    // Reproduces exact live failure: Planner falsely outputs action="done" on step 0
+    // for phonetic 'Close Rust Brover.' even though the IDE window is open.
+    let planner = Arc::new(ScriptedPlanner::new(vec![
+        PlanStep {
+            thought: "Rust Brover is not visible on screen, likely already closed.".into(),
+            target_desc: "Rust Brover window".into(),
+            action: "done".into(),
+            text: None,
+        },
+        PlanStep {
+            thought: "Window is now closed.".into(),
+            target_desc: "desktop".into(),
+            action: "done".into(),
+            text: None,
+        },
+    ]));
+
+    let os = Arc::new(IdeWindowOs {
+        ide_open: AtomicBool::new(true),
+        kill_switch: KillSwitchFlag::new(),
+    });
+    let session = DiveSession::new(
+        os.clone(),
+        planner,
+        Arc::new(ScriptedGrounder::new(vec![])),
+        DiveSessionConfig::default(),
+    );
+
+    let report = session.run_instruction("Close Rust Brover.").unwrap();
+    assert_eq!(report.stop_reason, SessionStopReason::Completed);
+    assert_eq!(
+        report.steps_executed, 1,
+        "step 0 premature done must be converted to Alt+F4 rather than exiting in 0 steps"
+    );
+    assert!(
+        !os.ide_open.load(Ordering::SeqCst),
+        "active IDE window must be closed by Alt+F4"
+    );
+}
+
+#[test]
+fn test_dive_session_passes_previous_completed_instruction_to_contextual_followup() {
+    use std::sync::Mutex;
+
+    struct RecordingInstructionPlanner {
+        seen_instructions: Mutex<Vec<String>>,
+    }
+
+    impl Planner for RecordingInstructionPlanner {
+        fn plan(
+            &self,
+            instruction: &str,
+            _frame: &CapturedFrame,
+            history: &[ActionSchema],
+            _cancel: &CancelFlag,
+        ) -> AgentResult<PlanStep> {
+            if history.is_empty() {
+                self.seen_instructions
+                    .lock()
+                    .unwrap()
+                    .push(instruction.to_string());
+            }
+            if instruction.to_ascii_lowercase().starts_with("close ") && history.is_empty() {
+                Ok(PlanStep {
+                    thought: "Close window via Alt+F4".into(),
+                    target_desc: "active window".into(),
+                    action: "key_press".into(),
+                    text: Some("Alt+F4".into()),
+                })
+            } else {
+                Ok(PlanStep {
+                    thought: "Done".into(),
+                    target_desc: "none".into(),
+                    action: "done".into(),
+                    text: None,
+                })
+            }
+        }
+    }
+
+    let os = Arc::new(MockOsAdapter::with_frame(sample_frame()));
+    let planner = Arc::new(RecordingInstructionPlanner {
+        seen_instructions: Mutex::new(Vec::new()),
+    });
+    let session = DiveSession::new(
+        os,
+        planner.clone(),
+        Arc::new(ScriptedGrounder::new(vec![])),
+        DiveSessionConfig::default(),
+    );
+
+    // Turn 1: Open Mozilla Thunderbird
+    let r1 = session.run_instruction("Open Mozilla Thunderbird").unwrap();
+    assert_eq!(r1.stop_reason, SessionStopReason::Completed);
+
+    // Turn 2: Contextual follow-up ("Close the last program.") must receive Turn 1 context
+    let r2 = session.run_instruction("Close the last program.").unwrap();
+    assert_eq!(r2.stop_reason, SessionStopReason::Completed);
+
+    // Turn 3: Standalone explicit instruction ("Open Google Chrome.") stays clean without old turn noise
+    let r3 = session.run_instruction("Open Google Chrome.").unwrap();
+    assert_eq!(r3.stop_reason, SessionStopReason::Completed);
+
+    let seen = planner.seen_instructions.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], "Open Mozilla Thunderbird");
+    assert!(
+        seen[1].contains("Close the last program.")
+            && seen[1].contains("Open Mozilla Thunderbird"),
+        "contextual follow-up must include previous completed instruction, got: {}",
+        seen[1]
+    );
+    assert_eq!(
+        seen[2], "Open Google Chrome.",
+        "non-contextual explicit instruction must not be polluted with prior turn text"
     );
 }

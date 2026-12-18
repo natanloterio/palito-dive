@@ -16,7 +16,7 @@ use serde_json::json;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -477,7 +477,11 @@ pub fn build_planner_request_with_options(
         .map(|ci| format!("Custom instructions (always obey): {ci}\n"))
         .unwrap_or_default();
     let rule_1 = if is_close_instruction(instruction) {
-        "1. Inspect the current screenshot FIRST: for this close/quit instruction, if the target application window or tab is ALREADY closed and no longer visible on screen, respond immediately with action=\"done\"; otherwise NEVER respond with action=\"done\" while it is still visible on screen — click its top-right \"X\" close button (or use action=\"key_press\" with text=\"Alt+F4\" when that window is focused, or text=\"Ctrl+W\" to close a browser tab)."
+        if history.is_empty() {
+            "1. Inspect the current screenshot FIRST: for this close/quit instruction, NEVER respond with action=\"done\" while any application window or tab is still visible on screen (even if its window title is small or phonetically transcribed) — click the visible window's top-right \"X\" close button (or use action=\"key_press\" with text=\"Alt+F4\" when that window is focused, or text=\"Ctrl+W\" to close a browser tab)."
+        } else {
+            "1. Inspect the current screenshot FIRST: for this close/quit instruction, if the target application window or tab is ALREADY closed and no longer visible on screen, respond immediately with action=\"done\"; otherwise NEVER respond with action=\"done\" while it is still visible on screen — click its top-right \"X\" close button (or use action=\"key_press\" with text=\"Alt+F4\" when that window is focused, or text=\"Ctrl+W\" to close a browser tab)."
+        }
     } else {
         "1. Inspect the current screenshot FIRST: if the requested application window, website, new tab, or UI state is ALREADY open and visible on screen (or the instruction is already complete), respond immediately with action=\"done\"."
     };
@@ -1365,6 +1369,31 @@ fn is_pure_close_app_instruction(instruction: &str) -> bool {
     is_single_clause_instruction(instruction) && is_close_window_instruction(instruction)
 }
 
+fn is_contextual_followup_instruction(instruction: &str) -> bool {
+    let lower = instruction.trim().to_ascii_lowercase();
+    let has_backref_word = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "last" | "previous" | "prior"));
+    if has_backref_word {
+        return true;
+    }
+    [
+        "close it",
+        "quit it",
+        "exit it",
+        "reopen it",
+        "minimize it",
+        "this window",
+        "this app",
+        "this program",
+        "that window",
+        "that app",
+        "that program",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 /// Main desktop agent loop connecting `OsAdapter`, `Planner`, `Grounder`,
 /// Kill Switch cancellation, and optional local trajectory recording.
 pub struct DiveSession {
@@ -1378,6 +1407,7 @@ pub struct DiveSession {
     stuck_diff_threshold: f32,
     post_action_settle: std::time::Duration,
     debug: bool,
+    last_completed_instruction: Mutex<Option<String>>,
 }
 
 impl DiveSession {
@@ -1398,6 +1428,7 @@ impl DiveSession {
             stuck_diff_threshold: DEFAULT_STUCK_DIFF_THRESHOLD,
             post_action_settle: std::time::Duration::ZERO,
             debug: false,
+            last_completed_instruction: Mutex::new(None),
         }
     }
 
@@ -1471,6 +1502,38 @@ impl DiveSession {
     pub fn run_instruction_with_cancel(
         &self,
         instruction: &str,
+        cancel: CancelFlag,
+    ) -> AgentResult<SessionReport> {
+        let planner_instruction = if is_contextual_followup_instruction(instruction) {
+            let prev = self
+                .last_completed_instruction
+                .lock()
+                .expect("last_completed_instruction lock poisoned")
+                .clone();
+            match prev {
+                Some(prev_instr) => {
+                    format!("{instruction} (Previous completed instruction: \"{prev_instr}\")")
+                }
+                None => instruction.to_string(),
+            }
+        } else {
+            instruction.to_string()
+        };
+
+        let report = self.run_instruction_inner(instruction, &planner_instruction, cancel)?;
+        if report.stop_reason == SessionStopReason::Completed {
+            *self
+                .last_completed_instruction
+                .lock()
+                .expect("last_completed_instruction lock poisoned") = Some(instruction.to_string());
+        }
+        Ok(report)
+    }
+
+    fn run_instruction_inner(
+        &self,
+        instruction: &str,
+        planner_instruction: &str,
         cancel: CancelFlag,
     ) -> AgentResult<SessionReport> {
         let session_start = Instant::now();
@@ -1628,7 +1691,10 @@ impl DiveSession {
                     text: None,
                 }
             } else {
-                match self.planner.plan(instruction, &frame, &history, &cancel) {
+                match self
+                    .planner
+                    .plan(planner_instruction, &frame, &history, &cancel)
+                {
                     Ok(plan) => plan,
                     Err(AgentError::Cancelled)
                     | Err(AgentError::Manager(ManagerError::Cancelled)) => {
@@ -1709,7 +1775,12 @@ impl DiveSession {
 
             let mut dismiss_popup_before_close = false;
             if is_close_window_instruction(instruction) {
-                if window_closed_transition_seen
+                if history.is_empty() && plan.action.trim().eq_ignore_ascii_case("done") {
+                    plan.thought =
+                        "Attempt Alt+F4 to close active window on step 0".to_string();
+                    plan.action = "key_press".to_string();
+                    plan.text = Some("Alt+F4".to_string());
+                } else if window_closed_transition_seen
                     && is_pure_close_app_instruction(instruction)
                     && (is_click_action(&plan.action)
                         || plan.action.trim().eq_ignore_ascii_case("key_press"))
