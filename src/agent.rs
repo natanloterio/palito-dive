@@ -1,6 +1,10 @@
 use crate::os::{
-    CapturedFrame, KillSwitchFlag, MouseButton, NORMALIZED_MAX, NormalizedCoord, OsAdapter,
-    OsError, RegionRect, UiAction,
+    CapturedFrame, DesktopStateSnapshot, KillSwitchFlag, MouseButton, NORMALIZED_MAX,
+    NormalizedCoord, OsAdapter, OsError, RegionRect, UiAction,
+};
+use crate::strategy::{
+    TargetAppStatus, TaskIntent, build_strategy_plan, is_goal_satisfied_by_state,
+    is_safe_to_send_window_close_shortcut,
 };
 use palito::chat::Message;
 use palito::grammar::JsonSchema;
@@ -209,6 +213,18 @@ pub trait Planner: Send + Sync {
         history: &[ActionSchema],
         cancel: &CancelFlag,
     ) -> AgentResult<PlanStep>;
+
+    fn plan_with_state(
+        &self,
+        instruction: &str,
+        frame: &CapturedFrame,
+        history: &[ActionSchema],
+        desktop_state: Option<&DesktopStateSnapshot>,
+        cancel: &CancelFlag,
+    ) -> AgentResult<PlanStep> {
+        let _ = desktop_state;
+        self.plan(instruction, frame, history, cancel)
+    }
 }
 
 /// Visual localization trait that maps a semantic `target_desc` onto a normalized `0..=1000` coordinate.
@@ -450,6 +466,26 @@ pub fn build_planner_request_with_options(
     vision_capable: bool,
     custom_instructions: Option<&str>,
 ) -> AgentResult<LlmRequest> {
+    build_planner_request_with_state(
+        instruction,
+        frame,
+        history,
+        vision_capable,
+        custom_instructions,
+        None,
+    )
+}
+
+/// Build the deterministic (`temperature = 0.0`) planner [`LlmRequest`] with optional persistent
+/// `custom_instructions` and live [`DesktopStateSnapshot`] state + strategy guidance.
+pub fn build_planner_request_with_state(
+    instruction: &str,
+    frame: &CapturedFrame,
+    history: &[ActionSchema],
+    vision_capable: bool,
+    custom_instructions: Option<&str>,
+    desktop_state: Option<&DesktopStateSnapshot>,
+) -> AgentResult<LlmRequest> {
     let history_entries: Vec<PlannerHistoryEntry<'_>> = history
         .iter()
         .enumerate()
@@ -476,6 +512,21 @@ pub fn build_planner_request_with_options(
         .filter(|s| !s.is_empty())
         .map(|ci| format!("Custom instructions (always obey): {ci}\n"))
         .unwrap_or_default();
+    let strategy = desktop_state.map(|snap| build_strategy_plan(instruction, Some(snap)));
+    let desktop_state_block = match (desktop_state, strategy.as_ref()) {
+        (Some(snap), Some(strat)) => {
+            if strat.planner_guidance.is_empty() {
+                format!("Desktop state: {}\n", snap.format_for_planner())
+            } else {
+                format!(
+                    "Desktop state: {}\n{}\n",
+                    snap.format_for_planner(),
+                    strat.planner_guidance
+                )
+            }
+        }
+        _ => String::new(),
+    };
     let rule_1 = if is_close_instruction(instruction) {
         if history.is_empty() {
             "1. Inspect the current screenshot FIRST: for this close/quit instruction, NEVER respond with action=\"done\" while any application window or tab is still visible on screen (even if its window title is small or phonetically transcribed) — click the visible window's top-right \"X\" close button (or use action=\"key_press\" with text=\"Alt+F4\" when that window is focused, or text=\"Ctrl+W\" to close a browser tab)."
@@ -485,15 +536,25 @@ pub fn build_planner_request_with_options(
     } else {
         "1. Inspect the current screenshot FIRST: if the requested application window, website, new tab, or UI state is ALREADY open and visible on screen (or the instruction is already complete), respond immediately with action=\"done\"."
     };
+    let allow_minimized_dock_restore = strategy.as_ref().is_some_and(|strat| {
+        matches!(strat.intent, TaskIntent::CloseApp { .. })
+            && strat.target_status == Some(TargetAppStatus::MinimizedOrOffScreen)
+    });
+    let rule_2 = if allow_minimized_dock_restore {
+        "2. NEVER click a taskbar/dock application icon if that application's window is already open on screen, or if Previous steps already clicked that taskbar/dock icon — EXCEPTION: when the target app to close is currently MINIMIZED or off-screen, clicking its taskbar/dock icon ONCE to restore and focus it is explicitly allowed."
+    } else {
+        "2. NEVER click a taskbar/dock application icon if that application's window is already open on screen, or if Previous steps already clicked that taskbar/dock icon, because clicking an open app's taskbar icon minimizes and hides its window."
+    };
     let prompt = format!(
         "You are a desktop automation planner.\n\
          Instruction: {instruction}\n\
          {custom_block}\
          Screen frame: {}x{} (sequence {}).\n\
+         {desktop_state_block}\
          Previous steps: {history_json}\n\
          Rules:\n\
          {rule_1}\n\
-         2. NEVER click a taskbar/dock application icon if that application's window is already open on screen, or if Previous steps already clicked that taskbar/dock icon, because clicking an open app's taskbar icon minimizes and hides its window.\n\
+         {rule_2}\n\
          3. action=\"type_text\" does NOT click target_desc — before typing into an unfocused address bar, search box, or text field, execute action=\"click\" on that input field first, then action=\"type_text\" with ONLY the literal characters or URL in \"text\" (e.g. \"wikipedia.org\"), then action=\"key_press\" with text=\"Enter\" to submit.\n\
          4. To open a new browser tab, use action=\"key_press\" with text=\"Ctrl+T\" or action=\"click\" on the \"+\" New Tab button in the tab bar — never click the address bar or type a URL when asked only to open a new tab; once the New Tab page is visible, respond with action=\"done\". Keep \"thought\" concise (under 20 words).\n\
          5. When asked to show, point out, highlight, or locate a UI element WITHOUT clicking it, use action=\"annotate\" with target_desc set to that element (and optional note in \"text\"); if Previous steps ALREADY executed action=\"annotate\" for this request, respond immediately with action=\"done\". When asked to clear or remove screen annotations/drawings, use action=\"clear_overlay\", and once Previous steps contains action=\"clear_overlay\", respond immediately with action=\"done\".\n\
@@ -645,17 +706,29 @@ impl Planner for UnifiedSingleModelAgent {
         history: &[ActionSchema],
         cancel: &CancelFlag,
     ) -> AgentResult<PlanStep> {
+        self.plan_with_state(instruction, frame, history, None, cancel)
+    }
+
+    fn plan_with_state(
+        &self,
+        instruction: &str,
+        frame: &CapturedFrame,
+        history: &[ActionSchema],
+        desktop_state: Option<&DesktopStateSnapshot>,
+        cancel: &CancelFlag,
+    ) -> AgentResult<PlanStep> {
         if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
 
         let client = self.manager.llm(self.planner_target.clone())?;
-        let request = build_planner_request_with_options(
+        let request = build_planner_request_with_state(
             instruction,
             frame,
             history,
             client.capabilities().vision,
             self.custom_instructions.as_deref(),
+            desktop_state,
         )?;
 
         let text = generate_chat_or_prompt(&client, request, cancel)?;
@@ -1369,6 +1442,18 @@ fn is_pure_close_app_instruction(instruction: &str) -> bool {
     is_single_clause_instruction(instruction) && is_close_window_instruction(instruction)
 }
 
+fn is_window_close_shortcut_plan(plan: &PlanStep) -> bool {
+    if !plan.action.trim().eq_ignore_ascii_case("key_press") {
+        return false;
+    }
+    let key = plan
+        .text
+        .as_deref()
+        .unwrap_or(&plan.target_desc)
+        .trim();
+    key.eq_ignore_ascii_case("alt+f4") || key.eq_ignore_ascii_case("ctrl+q")
+}
+
 fn is_contextual_followup_instruction(instruction: &str) -> bool {
     let lower = instruction.trim().to_ascii_lowercase();
     let has_backref_word = lower
@@ -1573,6 +1658,39 @@ impl DiveSession {
                 ));
             }
 
+            let desktop_state = self.os.desktop_state();
+            let strategy = build_strategy_plan(planner_instruction, desktop_state.as_ref());
+            if self.debug
+                && let Some(ref snap) = desktop_state
+            {
+                eprintln!(
+                    "[{}] [DEBUG] [step {step}] desktop state: {}",
+                    crate::log_ts(),
+                    snap.format_for_planner()
+                );
+            }
+
+            if let Some(ref snap) = desktop_state
+                && matches!(
+                    strategy.intent,
+                    TaskIntent::OpenApp { .. } | TaskIntent::CloseApp { .. }
+                )
+                && is_goal_satisfied_by_state(&strategy, snap)
+            {
+                if self.debug {
+                    eprintln!(
+                        "[{}] [DEBUG] [step {step}] state verified goal satisfied",
+                        crate::log_ts()
+                    );
+                }
+                return Ok(self.finish_report(
+                    SessionStopReason::Completed,
+                    history,
+                    trajectory_path,
+                    session_start,
+                ));
+            }
+
             if is_single_clause_instruction(instruction)
                 && is_visual_guide_only_instruction(instruction)
                 && history
@@ -1632,7 +1750,7 @@ impl DiveSession {
                 dock_opened_window = true;
                 awaiting_dock_window_open = false;
             }
-            if awaiting_window_close && frame_diff >= 0.25 {
+            if desktop_state.is_none() && awaiting_window_close && frame_diff >= 0.25 {
                 window_closed_transition_seen = true;
                 awaiting_window_close = false;
             }
@@ -1691,10 +1809,13 @@ impl DiveSession {
                     text: None,
                 }
             } else {
-                match self
-                    .planner
-                    .plan(planner_instruction, &frame, &history, &cancel)
-                {
+                match self.planner.plan_with_state(
+                    planner_instruction,
+                    &frame,
+                    &history,
+                    desktop_state.as_ref(),
+                    &cancel,
+                ) {
                     Ok(plan) => plan,
                     Err(AgentError::Cancelled)
                     | Err(AgentError::Manager(ManagerError::Cancelled)) => {
@@ -1774,7 +1895,71 @@ impl DiveSession {
             }
 
             let mut dismiss_popup_before_close = false;
-            if is_close_window_instruction(instruction) {
+            if let (Some(snap), TaskIntent::CloseApp { app_query }) =
+                (desktop_state.as_ref(), &strategy.intent)
+            {
+                if !is_safe_to_send_window_close_shortcut(&strategy, Some(snap)) {
+                    if plan.action.trim().eq_ignore_ascii_case("done")
+                        || is_window_close_shortcut_plan(&plan)
+                    {
+                        if strategy.target_status == Some(TargetAppStatus::MinimizedOrOffScreen) {
+                            plan.thought = format!(
+                                "Restore and focus minimized '{app_query}' via taskbar/dock before closing"
+                            );
+                            plan.target_desc =
+                                format!("{app_query} application icon on the taskbar/dock");
+                            plan.action = "click".to_string();
+                            plan.text = None;
+                        } else {
+                            plan.thought = format!("Focus '{app_query}' window before closing");
+                            plan.target_desc = format!("{app_query} window");
+                            plan.action = "click".to_string();
+                            plan.text = None;
+                        }
+                    }
+                } else {
+                    let tried_ctrl_q = history.iter().any(|h| {
+                        h.action.eq_ignore_ascii_case("key_press")
+                            && h.text
+                                .as_deref()
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("ctrl+q"))
+                    });
+                    let tried_alt_f4 = history.iter().any(|h| {
+                        h.action.eq_ignore_ascii_case("key_press")
+                            && h.text
+                                .as_deref()
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("alt+f4"))
+                    });
+                    let prev_was_dock_click = history.last().is_some_and(|h| {
+                        is_click_action(&h.action) && is_launcher_or_dock_target(&h.target_desc)
+                    });
+                    let should_escalate = plan.action.trim().eq_ignore_ascii_case("done")
+                        || (!history.is_empty()
+                            && (is_click_action(&plan.action)
+                                || plan.action.trim().eq_ignore_ascii_case("key_press")));
+
+                    if should_escalate {
+                        if !tried_ctrl_q {
+                            dismiss_popup_before_close =
+                                !prev_was_dock_click && frame_diff >= 0.001;
+                            consecutive_stuck_steps = 0;
+                            plan.thought =
+                                "Escalate window close to Ctrl+Q while target app is active"
+                                    .to_string();
+                            plan.action = "key_press".to_string();
+                            plan.text = Some("Ctrl+Q".to_string());
+                        } else if !tried_alt_f4 {
+                            dismiss_popup_before_close =
+                                !prev_was_dock_click && frame_diff >= 0.001;
+                            consecutive_stuck_steps = 0;
+                            plan.thought =
+                                "Escalate window close to Alt+F4 after Ctrl+Q".to_string();
+                            plan.action = "key_press".to_string();
+                            plan.text = Some("Alt+F4".to_string());
+                        }
+                    }
+                }
+            } else if is_close_window_instruction(instruction) {
                 if history.is_empty() && plan.action.trim().eq_ignore_ascii_case("done") {
                     plan.thought =
                         "Attempt Alt+F4 to close active window on step 0".to_string();
@@ -1856,12 +2041,23 @@ impl DiveSession {
             }
 
             if plan.action.trim().eq_ignore_ascii_case("done") {
-                return Ok(self.finish_report(
-                    SessionStopReason::Completed,
-                    history,
-                    trajectory_path,
-                    session_start,
-                ));
+                if let Some(ref snap) = desktop_state
+                    && matches!(strategy.intent, TaskIntent::CloseApp { .. })
+                    && !is_goal_satisfied_by_state(&strategy, snap)
+                {
+                    plan.thought =
+                        "Target app is still running in desktop state; wait before re-checking"
+                            .to_string();
+                    plan.action = "wait".to_string();
+                    plan.text = Some("250".to_string());
+                } else {
+                    return Ok(self.finish_report(
+                        SessionStopReason::Completed,
+                        history,
+                        trajectory_path,
+                        session_start,
+                    ));
+                }
             }
 
             if dock_opened_window
