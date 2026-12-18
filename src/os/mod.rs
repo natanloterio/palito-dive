@@ -1,11 +1,17 @@
 pub mod bridge;
 pub mod macos;
+pub mod state;
 pub mod wayland;
 pub mod windows;
 pub mod x11;
 
 pub use bridge::{BridgeControlEvent, BridgeOsAdapter};
 pub use macos::MacOsAdapter;
+pub use state::{
+    DesktopStateSnapshot, DesktopWindowInfo, WindowBounds, app_names_match,
+    bounds_intersect_region, collect_linux_desktop_state, parse_atspi_state_bits,
+    parse_proc_gui_app_name,
+};
 pub use wayland::WaylandAdapter;
 pub use windows::WindowsAdapter;
 pub use x11::X11Adapter;
@@ -343,6 +349,11 @@ pub trait OsAdapter: Send + Sync {
         None
     }
 
+    /// Optional real-time desktop state snapshot (running GUI apps and top-level windows).
+    fn desktop_state(&self) -> Option<DesktopStateSnapshot> {
+        None
+    }
+
     /// Shared kill-switch flag wired to the Floating Island Kill Switch button.
     fn kill_switch_flag(&self) -> KillSwitchFlag;
 
@@ -357,6 +368,7 @@ pub struct MockOsAdapter {
     frame: Mutex<OsResult<CapturedFrame>>,
     actions: Mutex<Vec<UiAction>>,
     inject_error: Mutex<Option<OsError>>,
+    desktop_state: Mutex<Option<DesktopStateSnapshot>>,
     flush_count: AtomicUsize,
     kill_switch: KillSwitchFlag,
     takeover: HumanTakeoverState,
@@ -368,6 +380,7 @@ impl MockOsAdapter {
             frame: Mutex::new(Ok(frame)),
             actions: Mutex::new(Vec::new()),
             inject_error: Mutex::new(None),
+            desktop_state: Mutex::new(None),
             flush_count: AtomicUsize::new(0),
             kill_switch: KillSwitchFlag::new(),
             takeover: HumanTakeoverState::new(),
@@ -379,6 +392,7 @@ impl MockOsAdapter {
             frame: Mutex::new(Err(err)),
             actions: Mutex::new(Vec::new()),
             inject_error: Mutex::new(None),
+            desktop_state: Mutex::new(None),
             flush_count: AtomicUsize::new(0),
             kill_switch: KillSwitchFlag::new(),
             takeover: HumanTakeoverState::new(),
@@ -391,6 +405,13 @@ impl MockOsAdapter {
 
     pub fn set_frame(&self, frame: CapturedFrame) {
         *self.frame.lock().expect("mock frame lock poisoned") = Ok(frame);
+    }
+
+    pub fn set_desktop_state(&self, state: Option<DesktopStateSnapshot>) {
+        *self
+            .desktop_state
+            .lock()
+            .expect("mock desktop_state lock poisoned") = state;
     }
 
     pub fn set_inject_error(&self, err: Option<OsError>) {
@@ -440,6 +461,13 @@ impl OsAdapter for MockOsAdapter {
 
     fn accessibility_tree(&self) -> Option<AccessibilityTree> {
         None
+    }
+
+    fn desktop_state(&self) -> Option<DesktopStateSnapshot> {
+        self.desktop_state
+            .lock()
+            .expect("mock desktop_state lock poisoned")
+            .clone()
     }
 
     fn kill_switch_flag(&self) -> KillSwitchFlag {

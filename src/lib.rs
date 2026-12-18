@@ -4,6 +4,7 @@ pub mod agent;
 pub mod doctor;
 pub mod jepa;
 pub mod os;
+pub mod strategy;
 pub mod ui;
 pub mod voice;
 

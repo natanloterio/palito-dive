@@ -11,8 +11,9 @@
 //! on Linux to compile the live `ashpd` + `pipewire` + `reis` integration.
 
 use crate::os::{
-    AccessibilityTree, CapturedFrame, KillSwitchFlag, MouseButton, NoopOverlay, OsAdapter, OsError,
-    OsResult, OverlayRenderer, OverlayTarget, RegionRect, UiAction,
+    AccessibilityTree, CapturedFrame, DesktopStateSnapshot, KillSwitchFlag, MouseButton,
+    NoopOverlay, OsAdapter, OsError, OsResult, OverlayRenderer, OverlayTarget, RegionRect,
+    UiAction,
 };
 #[cfg(not(feature = "wayland"))]
 use crate::os::MockOverlayRenderer;
@@ -1393,6 +1394,16 @@ impl OsAdapter for WaylandAdapter {
     }
 
     fn accessibility_tree(&self) -> Option<AccessibilityTree> {
+        None
+    }
+
+    fn desktop_state(&self) -> Option<DesktopStateSnapshot> {
+        #[cfg(all(feature = "wayland", target_os = "linux"))]
+        if self.live_portal.is_some() {
+            return Some(crate::os::state::collect_linux_desktop_state(
+                self.active_region(),
+            ));
+        }
         None
     }
 
